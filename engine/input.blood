@@ -1,0 +1,95 @@
+namespace hematite
+
+// Only send these events directly to a Hematite view. No system event posting.
+priv fn event_word(inv: u64, index: u64, value: u64, extra: u64 = 0) needs { Mac } {
+    let store = msg(cls("NSMutableData"), "dataWithLength:", 16)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(value)
+    bytes.push_u64_le(extra)
+    let data = Mac.put(msg(store, "mutableBytes"), bytes.view_of())
+    let _ = msg(inv, "setArgument:atIndex:", data, index)
+}
+priv fn local_event(win: u64, k: u64, x: f64, y: f64, code: u64 = 0, chars: str = "", flags: u64 = 0) -> u64 needs { Mac } {
+    let klass = cls("NSEvent")
+    let key = k == 10 || k == 11
+    let sel = if key {
+        Mac.sel(std.ffi.cstr_static("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:").as_ptr())
+    } else {
+        Mac.sel(std.ffi.cstr_static("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:").as_ptr())
+    }
+    let sign = msg(klass, "methodSignatureForSelector:", sel)
+    let inv = msg(cls("NSInvocation"), "invocationWithMethodSignature:", sign)
+    set(inv, "setTarget:", klass)
+    set(inv, "setSelector:", sel)
+    event_word(inv, 2, k)
+    event_word(inv, 3, x.to_bits(), y.to_bits())
+    event_word(inv, 4, flags)
+    event_word(inv, 5, 0)
+    event_word(inv, 6, msg(win, "windowNumber"))
+    event_word(inv, 7, 0)
+    event_word(inv, 8, if key { ns(chars) } else { 1 })
+    event_word(inv, 9, if key { ns(chars) } else { 1 })
+    event_word(inv, 10, 0)
+    if key { event_word(inv, 11, code) }
+    let _ = msg(inv, "invoke")
+    let data = msg(cls("NSMutableData"), "dataWithLength:", 8)
+    set(inv, "getReturnValue:", msg(data, "mutableBytes"))
+    let buf: Vec<u8> = Vec.filled(8, 0)
+    Mac.copy(msg(data, "bytes"), mut buf)
+    std.bytes.load_u64_le(buf, 0)
+}
+priv fn web_action(verb: str) -> bool {
+    one(verb, "back forward reload status wait read links find viewport click type key")
+}
+priv fn can_send(obj: u64, method: str) -> bool needs { Mac } {
+    provide { std.mem.Arena } {
+        let sel = Mac.sel((std.ffi.CStr.from_str(method) ?? return false).as_ptr())
+        msg(obj, "respondsToSelector:", sel) != 0
+    }
+}
+priv fn web_input(d: Shell, web: u64, a: Vec<str>) -> Reply needs { Mac } {
+    let frame = components(web, "frame")
+    if frame.len() < 4 { return no("Cannot read web bounds.") }
+    let op = arg(a, 1)
+    if op == "viewport" {
+        let top = d.geometry.height - frame[1] - frame[3]
+        return yes("Top-left in window capture, in points", "{\"left\":${frame[0]},\"top\":$top,\"width\":${frame[2]},\"height\":${frame[3]}}")
+    }
+    if !d.pop.kind.is_empty() || d.conflict != 0 { return no("Dismiss the open panel before interacting with a page.") }
+    if msg(web, "isLoading") != 0 { return no("Run web wait first.") }
+    if op == "click" {
+        let x = std.num.parse_u64(arg(a, 2)) ?? return no("Specify X in points from the left of the page.")
+        let y = std.num.parse_u64(arg(a, 3)) ?? return no("Specify Y in points from the top of the page.")
+        if x.to_f64() >= frame[2] || y.to_f64() >= frame[3] { return no("Outside the web pane. Inspect web viewport.") }
+        let px = frame[0] + x.to_f64() + 0.5
+        let py = frame[1] + frame[3] - y.to_f64() - 0.5
+        let v = msg(d.root, "hitTest:", 0, 0, 0, 0, px, py)
+        if v != web && msg(v, "isDescendantOf:", web) == 0 { return no("The web page is covered.") }
+        set(d.win, "makeFirstResponder:", web)
+        set(v, "mouseDown:", local_event(d.win, 1, px, py))
+        set(v, "mouseUp:", local_event(d.win, 2, px, py))
+        return yes("Sent page click. Check web status for navigation.")
+    }
+    let value = arg(a, 2)
+    if value.is_empty() { return no("Specify text or a key.") }
+    set(d.win, "makeFirstResponder:", web)
+    let target = msg(d.win, "firstResponder")
+    if target != web && (!can_send(target, "isDescendantOf:") || msg(target, "isDescendantOf:", web) == 0) { return no("The web page could not take focus.") }
+    if op == "type" {
+        if can_send(target, "insertText:replacementRange:") {
+            let _ = msg(target, "insertText:replacementRange:", ns(value), 9223372036854775807, 0)
+        } else if can_send(target, "insertText:") { set(target, "insertText:", ns(value)) }
+        else { return no("Select a text field in the page first.") }
+        return yes("Sent text to the page")
+    }
+    let pairs: Vec<(str, u64, str)> = [("return", 36, "\r"), ("enter", 36, "\r"), ("tab", 48, "\t"), ("escape", 53, "\u{1b}"), ("backspace", 51, "\u{7f}"), ("space", 49, " "), ("left", 123, "\u{f702}"), ("right", 124, "\u{f703}"), ("up", 126, "\u{f700}"), ("down", 125, "\u{f701}")]
+    for pair in pairs {
+        let (key, code, chars) = pair
+        if key == value {
+            set(target, "keyDown:", local_event(d.win, 10, 0.0, 0.0, code, chars))
+            set(target, "keyUp:", local_event(d.win, 11, 0.0, 0.0, code, chars))
+            return yes("Sent $value to the page")
+        }
+    }
+    no("Use return, tab, escape, space, backspace or an arrow direction.")
+}

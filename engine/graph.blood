@@ -1,0 +1,145 @@
+namespace hematite
+
+@derive(Copy)
+priv struct Point {
+    x: f64
+    y: f64
+    degree: u64 = 0
+}
+
+priv fn clamp(v: f64, lo: f64, hi: f64) -> f64 { std.num.max(lo, std.num.min(hi, v)) }
+
+// A deterministic spring layout avoids a jump every time a pane is redrawn.
+// Bound the quadratic pass. The graph data command always exposes the full set.
+priv fn points(g: Graph, w: f64, h: f64, center: str, scale: f64) -> Vec<Point> {
+    let n = std.num.min(g.paths.len(), 128)
+    let pts: Vec<Point> = []
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let radius = std.num.min(cx, cy)
+    let fixed = n
+    for i in 0..n {
+        let angle = i.to_f64() * 2.39996323
+        let r = ((i + 1).to_f64() / n.to_f64()).sqrt() * 0.8
+        pts.push(Point { x: cx + angle.cos() * cx * r, y: cy + angle.sin() * cy * r })
+        if center == g.paths[i] { fixed = i }
+    }
+    for e in g.edges {
+        if e.source < n && e.target < n { pts[e.source].degree += 1; pts[e.target].degree += 1 }
+    }
+    let spacing = clamp((w * h / std.num.max(n, 1).to_f64()).sqrt() * 0.75, 38.0, 164.0)
+    for step in 0..76 {
+        let forces: Vec<Point> = Vec.filled(n, Point { x: 0.0, y: 0.0 })
+        let cap = radius * 0.055 * (76 - step).to_f64() / 76.0
+        for i in 0..n {
+            for j in i + 1..n {
+                let x = pts[i].x - pts[j].x
+                let y = pts[i].y - pts[j].y
+                let k = spacing * spacing / (x * x + 1.65 * y * y + 1.0)
+                forces[i].x += x * k
+                forces[i].y += y * k
+                forces[j].x -= x * k
+                forces[j].y -= y * k
+            }
+        }
+        for e in g.edges {
+            let i = e.source
+            let j = e.target
+            if i >= n || j >= n { continue }
+            let x = pts[i].x - pts[j].x
+            let y = pts[i].y - pts[j].y
+            let k = (x * x + y * y).sqrt() / spacing
+            forces[i].x -= x * k
+            forces[i].y -= y * k
+            forces[j].x += x * k
+            forces[j].y += y * k
+        }
+        for i in 0..n {
+            if i == fixed { pts[i].x = cx; pts[i].y = cy; continue }
+            let x = forces[i].x + (cx - pts[i].x) * 0.72
+            let y = forces[i].y + (cy - pts[i].y) * 0.72
+            let speed = std.num.min(0.18, cap / std.num.max(0.01, (x * x + y * y).sqrt()))
+            pts[i].x = clamp(pts[i].x + x * speed, 56.0, w - 56.0)
+            pts[i].y = clamp(pts[i].y + y * speed, 44.0, h - 26.0)
+        }
+    }
+    for i in 0..n {
+        pts[i].x = (cx + (pts[i].x - cx) * scale).floor()
+        pts[i].y = (cy + (pts[i].y - cy) * scale).floor()
+    }
+    pts
+}
+priv fn lines_view(parent: u64, pts: Vec<Point>, g: Graph, t: Theme, w: f64, h: f64, sidebar: bool = false) needs { Mac } {
+    let image = msg(msg(cls("NSImage"), "alloc"), "initWithSize:", 0, 0, 0, 0, w, h)
+    let _ = msg(image, "lockFocus")
+    let stroke = msg(cls("NSBezierPath"), "bezierPath")
+    let alpha = if sidebar { if t.light { 0.79 } else { 0.63 } } else { t.graphOpacity }
+    let _ = msg(msg(hex(t.muted), "colorWithAlphaComponent:", 0, 0, 0, 0, alpha), "setStroke")
+    real(stroke, "setLineWidth:", 1.2)
+    for e in g.edges {
+        if e.source >= pts.len() || e.target >= pts.len() { continue }
+        real(stroke, "moveToPoint:", pts[e.source].x, pts[e.source].y)
+        if sidebar && e.source != 0 && e.target != 0 {
+            local_chord(stroke, pts[e.source], pts[e.target], pts[0])
+        } else { real(stroke, "lineToPoint:", pts[e.target].x, pts[e.target].y) }
+    }
+    let _ = msg(stroke, "stroke")
+    let _ = msg(image, "unlockFocus")
+    let img = view(parent, "NSImageView", 0.0, 0.0, w, h)
+    set(img, "setImage:", image)
+    release(image)
+}
+
+priv fn draw_graph(mut d: Shell, m: Model, p: Pane, t: Theme, area: u64, w: f64, h: f64, which: str) needs { Mac } {
+    let graph = graph_data(m, p.target, p.query)
+    let total = graph.paths.len()
+    let inset: f64 = 22.0
+    let title = if p.target.is_empty() { "All notes" } else { name(p.target) }
+    let _ = label(area, title, inset, h - 51.0, w - 160.0, 19.0, t.heading, true)
+    let suffix = if total > 128 { "   First 128 shown" } else { "" }
+    let _ = label(area, "$total notes     ${graph.edges.len()} links$suffix", inset, h - 77.0, w - 44.0, 12.0, t.muted)
+    let _ = icon(mut d, area, t, w - 47.0, h - 52.0, "line.3.horizontal.decrease.circle", "Filter graph", ["form", "graph filter", p.query.clone(), which.clone()], !p.query.is_empty())
+    if !p.target.is_empty() || !p.query.is_empty() {
+        let _ = action(mut d, area, t, w - 136.0, h - 51.0, 87.0, "All notes", ["in", which.clone(), "graph", "all"])
+    }
+    if !p.query.is_empty() {
+        let mode = if p.target.is_empty() { "all" } else { "local" }
+        let _ = action(mut d, area, t, 14.0, 14.0, w - 175.0, "×   ${p.query}", ["in", which.clone(), "graph", mode], true)
+    }
+    let scale = p.zoom.to_f64() / 100.0
+    let view_height = h - 124.0
+    let s = scroll(area, 0.0, 48.0, w, view_height)
+    set(s, "setHasHorizontalScroller:", 1)
+    let width = w * std.num.max(scale, 1.0)
+    let height = view_height * std.num.max(scale, 1.0)
+    let plane = make("NSView", 0.0, 0.0, width, height)
+    set(s, "setDocumentView:", plane)
+    release(plane)
+    real(plane, "scrollPoint:", (width - w) * 0.5, (height - view_height) * 0.5)
+    let pts = points(graph, width, height, p.target, std.num.min(1.0, scale))
+    if pts.is_empty() {
+        let _ = label(plane, "No matching notes", inset, height - 60.0, w - 44.0, 14.0, t.muted)
+    } else { lines_view(plane, pts, graph, t, width, height) }
+    for i in 0..pts.len() {
+        let pt = pts[i]
+        let path = graph.paths[i]
+        let hot = p.target == path
+        let color = if hot || pt.degree >= 3 { t.accent } else if pt.degree > 0 { t.ink } else { t.muted }
+        let r = if hot { 12.0 } else { 4.5 + std.num.min(7.5, pt.degree.to_f64() * 0.9) }
+        rounded(rect(plane, pt.x - r - 3.0, pt.y - r - 3.0, 2.0 * r + 6.0, 2.0 * r + 6.0, t.paper), r + 3.0)
+        rounded(rect(plane, pt.x - r, pt.y - r, 2.0 * r, 2.0 * r, color), r)
+        let show = hot || pts.len() <= 33 || pt.degree >= 5 || scale > 1.6
+        let width_label: f64 = if show { std.num.min(170.0, name(path).len().to_f64() * 7.0 + 26.0) } else { 26.0 }
+        let x = clamp(pt.x - width_label / 2.0, 1.0, width - width_label - 1.0)
+        if show {
+            let text = label(plane, name(path), x, pt.y - r - 23.0, width_label, 12.0, if hot { t.accent } else { t.ink }, hot)
+            set(text, "setAlignment:", 1)
+            set(text, "setDrawsBackground:", 1)
+            set(text, "setBackgroundColor:", hex(t.paper))
+        }
+        let _ = hit(mut d, plane, x, pt.y - r - 22.0, width_label, 2.0 * r + 28.0, path, ["open", path.clone(), which.clone()])
+    }
+    let _ = icon(mut d, area, t, w - 139.0, 14.0, "minus", "Zoom out", ["zoom", "${std.num.max(p.zoom - 20, 40)}", which.clone()])
+    let _ = action(mut d, area, t, w - 108.0, 14.0, 60.0, "${p.zoom}%", ["zoom", "100", which.clone()])
+    let _ = icon(mut d, area, t, w - 47.0, 14.0, "plus", "Zoom in", ["zoom", "${std.num.min(p.zoom + 20, 250)}", which.clone()])
+}

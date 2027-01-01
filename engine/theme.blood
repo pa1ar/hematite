@@ -1,0 +1,186 @@
+namespace hematite
+
+priv const DEFAULT_THEME: str = "blood"
+priv const BLOOD_GROUND: str = "#0a0a0a"
+priv const BLOOD_ACCENT: str = "#ff4258"
+priv const BLOOD_WHITE: str = "#ffffff"
+
+priv fn theme_names() -> Vec<str> {
+    [DEFAULT_THEME, "graphite", "paper", "pine", "ocean"]
+}
+
+// Translate a deliberately small CSS vocabulary into AppKit attributes.
+// This never executes code or loads remote fonts, images or imports.
+priv struct Theme {
+    paper: str
+    side: str
+    rule: str
+    ink: str
+    muted: str
+    accent: str
+    selected: str
+    heading: str
+    textSelection: str = ""
+    textOnSelection: str = ""
+    highlight: str = ""
+    highlightInk: str = ""
+    link: str = ""
+    quote: str = ""
+    graphOpacity: f64 = 0.38
+    family: str = ""
+    titleFamily: str = "Georgia-Bold"
+    size: u64 = 17
+    spacing: u64 = 5
+    titleSize: u64 = 0
+    light: bool = false
+    error: str = ""
+}
+priv fn base_theme(s: Settings) -> Theme {
+    let t = match s.theme {
+        "graphite" => Theme { paper: "#1c1d20", side: "#16171a", rule: "#303238", ink: "#dedfe3", muted: "#a3a6af", accent: "#edbc81", selected: "#393128", heading: "#f4f1ed" }
+        "paper" => Theme { paper: "#fffcf6", side: "#f4f0e9", rule: "#d8d2c7", ink: "#322f2c", muted: "#65615a", accent: "#8f4319", selected: "#eadfcd", heading: "#221e19", light: true }
+        "pine" => Theme { paper: "#13201e", side: "#0f1918", rule: "#2b403c", ink: "#d8e6e3", muted: "#9cb6af", accent: "#88dbc2", selected: "#203f37", heading: "#eff7ef" }
+        "ocean" => Theme { paper: "#161d2a", side: "#111724", rule: "#2b354a", ink: "#dae4f6", muted: "#a2b3d2", accent: "#99c5ff", selected: "#263c5c", heading: "#f1f5ff" }
+        // Blood's printed crimson works under white text. Its brighter red
+        // stays legible at sidebar sizes on the dark selection tint.
+        _ => Theme {
+            paper: "#101011", side: BLOOD_GROUND, rule: "#29292b",
+            ink: "#e3e1dd", muted: "#a6a6aa", heading: BLOOD_WHITE,
+            accent: BLOOD_ACCENT, selected: "#321419", quote: "#ffddd4",
+            textSelection: "#dc1f3a", textOnSelection: BLOOD_WHITE,
+            highlight: BLOOD_ACCENT, highlightInk: BLOOD_GROUND, graphOpacity: 0.60
+        }
+    }
+    t.size = s.fontSize
+    t.spacing = s.lineSpacing
+    t
+}
+priv fn valid_hex(v: str) -> bool {
+    if v.len() != 7 || !v.starts_with("#") { return false }
+    for i in 1..7 {
+        let c = v.byte(i)
+        if !(c >= 48 && c <= 57) && !(c >= 65 && c <= 70) && !(c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+priv fn hex(v: str) -> u64 needs { Mac } {
+    let n = std.num.parse_u64_radix(v[1..7].clone(), 16) ?? 0
+    color((n / 65536).to_f64() / 255.0, ((n / 256) % 256).to_f64() / 255.0, (n % 256).to_f64() / 255.0)
+}
+priv fn css_rule(mut t: Theme, selector: str, k: str, value: str) {
+    let key = if k == "color" {
+        match selector {
+            "h1" | "h2" | "h3" => "--heading"
+            "a" => "--link"
+            "blockquote" => "--quote"
+            "mark" => "--text-on-highlight"
+            "aside" => "--muted"
+            _ => "--text"
+        }
+    } else if k == "background" || k == "background-color" {
+        if selector == "aside" { "--sidebar" } else if selector == "mark" { "--highlight" } else { "--background" }
+    } else { k.clone() }
+    if key == "font-family" || key == "--font" || key == "--title-font" {
+        let family = value.split(",")[0].trim().replace("\"", "").replace("'", "")
+        if selector == "h1" || key == "--title-font" { t.titleFamily = family } else { t.family = family }
+        return
+    }
+    if one(key, "font-size --font-size --line-spacing line-height") {
+        let number = std.num.parse_u64(value.replace("px", "").trim()) ?? 1000
+        if key == "--line-spacing" && number <= 16 { t.spacing = number }
+        else if key == "line-height" && in_range(number, t.size, t.size + 16) { t.spacing = number - t.size }
+        else if selector == "h1" && in_range(number, 16, 64) { t.titleSize = number }
+        else if in_range(number, 12, 32) && (key == "font-size" || key == "--font-size") { t.size = number }
+        else { t.error = "Out of range: $key $value" }
+        return
+    }
+    if !valid_hex(value) { t.error = "Use #RRGGBB for $key."; return }
+    match key {
+        "--background" | "--background-primary" => { t.paper = value.clone() }
+        "--sidebar" | "--background-secondary" => { t.side = value.clone() }
+        "--text" | "--text-normal" => { t.ink = value.clone() }
+        "--muted" | "--text-muted" => { t.muted = value.clone() }
+        "--accent" | "--interactive-accent" => { t.accent = value.clone() }
+        "--selection" => { t.selected = value.clone() }
+        "--text-selection" => { t.textSelection = value.clone() }
+        "--text-on-selection" => { t.textOnSelection = value.clone() }
+        "--highlight" => { t.highlight = value.clone() }
+        "--text-on-highlight" => { t.highlightInk = value.clone() }
+        "--border" => { t.rule = value.clone() }
+        "--heading" => { t.heading = value.clone() }
+        "--link" => { t.link = value.clone() }
+        "--quote" => { t.quote = value.clone() }
+        _ => { t.error = "Unsupported property: $key" }
+    }
+}
+priv fn styled(s: Settings, css: str) -> Theme {
+    let t = base_theme(s)
+    let work = css.trim()
+    while work.contains("/*") {
+        let start = work.find("/*") ?? break
+        let end = (work.find_from("*/", start + 2) ?? { t.error = "Unclosed CSS comment."; return t }) + 2
+        let kept = work[0..start].clone()
+        kept.push(work[end..work.len()].clone())
+        work = kept.trim()
+    }
+    if !work.is_empty() && !work.ends_with("}") { t.error = "Expected a closing brace."; return t }
+    for part in work.split("}") {
+        if part.trim().is_empty() { continue }
+        let block = part.split("{")
+        if block.len() != 2 { t.error = "Expected selector { property: value; }"; return t }
+        for item in block[0].split(",") {
+            let selector = item.trim()
+            if !one(selector, ":root body article .editor aside h1 h2 h3 a blockquote mark") { t.error = "Unsupported selector: $selector"; return t }
+            for rule in block[1].split(";") {
+                if rule.trim().is_empty() { continue }
+                let kv = rule.split(":")
+                if kv.len() != 2 { t.error = "Expected a property and value."; return t }
+                css_rule(mut t, selector, kv[0].trim(), kv[1].trim())
+                if !t.error.is_empty() { return t }
+            }
+        }
+    }
+    if t.link.is_empty() { t.link = t.accent.clone() }
+    if t.quote.is_empty() { t.quote = t.accent.clone() }
+    if t.highlight.is_empty() { t.highlight = t.selected.clone() }
+    if t.titleSize == 0 { t.titleSize = t.size + 16 }
+    t
+}
+priv fn preferences(mut m: Model, a: Vec<str>) -> Reply needs { std.sys.Fs } {
+    let op = a[0]
+    if op == "settings" { return yes("${m.dir}/settings.json", std.json.encode(m.prefs)) }
+    if op == "css" {
+        if a.len() == 1 { return yes("${m.dir}/theme.css", std.json.encode(m.css)) }
+        let css = tail(a, 1)
+        let t = styled(m.prefs, css)
+        if !t.error.is_empty() { return no(t.error) }
+        if (std.sys.Fs.read_text("${m.dir}/theme.css") ?? return no("Cannot read theme.css")) != m.css { return no("The CSS file changed on disk. Reload before saving.") }
+        if !atomic("${m.dir}/theme.css", css) { return no("Cannot save theme.css") }
+        m.css = css
+        return yes("Updated theme.css")
+    }
+    let key = if op == "theme" { "theme" } else { arg(a, 1) }
+    let value = if op == "theme" { arg(a, 1) } else { arg(a, 2) }
+    if op == "set" && a.len() != 3 { return no("Use set key value.") }
+    let n = std.num.parse_u64(value) ?? 999
+    let s = m.prefs.clone()
+    match key {
+        "theme" => { s.theme = value }
+        "fontSize" => { s.fontSize = n }
+        "lineSpacing" => { s.lineSpacing = n }
+        "defaultMode" => { s.defaultMode = value }
+        "leftWidth" => { s.leftWidth = n }
+        "rightWidth" => { s.rightWidth = n }
+        "dailyFolder" => { s.dailyFolder = value }
+        "templateFolder" => { s.templateFolder = value }
+        "showStatus" => {
+            if !one(value, "true false") { return no("Choose true or false.") }
+            s.showStatus = value == "true"
+        }
+        _ => { return no("Unknown setting. Run settings to list keys.") }
+    }
+    let bad = validate_prefs(s)
+    if !bad.is_empty() { return no(bad) }
+    m.prefs = s
+    yes("Saved $key", std.json.encode(m.prefs))
+}

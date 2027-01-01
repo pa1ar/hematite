@@ -1,0 +1,49 @@
+namespace hematite
+
+priv fn wait_page(web: u64, expected: str) -> bool needs { Mac } {
+    let loop_ref = msg(cls("NSRunLoop"), "currentRunLoop")
+    let prior = ""
+    // Navigation can be queued in the web content process even while
+    // isLoading is false. Require a stable location across run-loop turns.
+    for _ in 0..800 {
+        let url = current_url(web)
+        if msg(web, "isLoading") == 0 && valid_url(url) && (expected.is_empty() || url.contains(expected)) {
+            if prior == url { return true }
+            prior = url
+        } else { prior = "" }
+        set(loop_ref, "runUntilDate:", msg(cls("NSDate"), "dateWithTimeIntervalSinceNow:", 0, 0, 0, 0, 0.01))
+    }
+    false
+}
+
+// WebKit prints the current page to memory. This reads the rendered text and
+// URL annotations without evaluating any app scripts in the site's origin.
+priv fn read_web(web: u64, verb: str) -> Reply needs { Mac } {
+    if msg(web, "isLoading") != 0 { return no("Run web wait before reading the page.") }
+    if cls("PDFDocument") == 0 {
+        let lib = msg(cls("NSBundle"), "bundleWithPath:", ns("/System/Library/Frameworks/PDFKit.framework"))
+        let _ = msg(lib, "load")
+    }
+    let data = web_result(web, "pdf")
+    if data == 0 { return no("Cannot render the current page.") }
+    let doc = msg(msg(cls("PDFDocument"), "alloc"), "initWithData:", data)
+    if doc == 0 { return no("Cannot extract page content.") }
+    let value = ""
+    if verb == "read" { value = std.json.encode(string(msg(doc, "string"))) }
+    else {
+        let links: Vec<str> = []
+        for i in 0..msg(doc, "pageCount") {
+            let page = msg(doc, "pageAtIndex:", i)
+            let items = msg(page, "annotations")
+            for j in 0..msg(items, "count") {
+                let act = msg(msg(items, "objectAtIndex:", j), "action")
+                if msg(act, "isKindOfClass:", cls("PDFActionURL")) == 0 { continue }
+                let url = current_url(act)
+                if valid_url(url) && !links.contains(url) { links.push(url) }
+            }
+        }
+        value = std.json.encode(links)
+    }
+    release(doc)
+    yes(current_url(web), value)
+}

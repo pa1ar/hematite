@@ -1,0 +1,27 @@
+namespace hematite
+
+// NSTextView normally shares the window's undo manager. A second pane that
+// receives a programmatic update must not erase the first pane's undo stack.
+@derive(Copy)
+@repr(C, nopad)
+pub struct UndoMethodABI { priv tag: u8 }
+
+@c_fn("hematite_undo_manager")
+pub fn undo_manager(view: u64, selector: u64) -> u64 needs { Mac } {
+    let existing = Mac.associated(view, selector)
+    if existing != 0 { return existing }
+    let manager = msg(cls("NSUndoManager"), "new")
+    set(manager, "setLevelsOfUndo:", 200)
+    Mac.associate(view, selector, manager, 1)
+    release(manager)
+    manager
+}
+priv fn editor_class() -> str needs { Mac } {
+    if cls("HematiteTextView") != 0 { return "HematiteTextView" }
+    let editor = Mac.subclass(cls("NSTextView"), std.ffi.cstr_static("HematiteTextView").as_ptr(), 0)
+    if editor == 0 { return "NSTextView" }
+    let key = Mac.sel(std.ffi.cstr_static("undoManager").as_ptr())
+    if Mac.add_method(editor, key, Mac.editor_undo().raw(), std.ffi.cstr_static("@@:").as_ptr()) == 0 { return "NSTextView" }
+    Mac.register(editor)
+    "HematiteTextView"
+}

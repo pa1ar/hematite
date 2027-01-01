@@ -1,0 +1,433 @@
+namespace hematite
+
+// Git for the open vault. Runs the system git without a shell. See docs/git.md.
+
+priv struct GitRepo { root: str, dir: str }
+priv struct GitFail { message: str }
+priv struct GitRun {
+    ok: bool
+    out: Vec<u8>
+    err: str
+}
+priv struct GitRules {
+    size: u64 = 0
+    types: Vec<str>
+    folders: Vec<str>
+    large: Vec<str>
+}
+
+priv const GIT_BEGIN: str = "# hematite:begin (managed by Hematite, write your own rules below this block)"
+priv const GIT_END: str = "# hematite:end"
+
+priv fn git_command(root: str, args: Vec<str>) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    try { (true, git_dispatch(root, args)?) } catch { GitFail { message } => (false, message.clone()) }
+}
+
+priv fn git_dispatch(vault: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { GitFail } {
+    if vault.is_empty() { fail GitFail { message: "No vault is open." } }
+    let root = try { std.sys.Fs.resolve(vault)? } catch { std.sys.IoError { .. } => fail GitFail { message: "Vault folder not found: $vault" } }
+    let n = args.len()
+    let verb = if n == 0 { "" } else { args[0].clone() }
+    if verb == "init" && n == 1 { return git_init(root)? }
+    let known = (verb == "status" && n == 1) || ((verb == "diff" || verb == "log") && n <= 2) || ((verb == "show" || verb == "restore") && n == 3) || (verb == "commit" && (n == 2 || n == 3)) || verb == "ignore"
+    if !known { fail GitFail { message: git_usage() } }
+    let dir = git_repo(root)?
+    if verb == "ignore" { return git_ignore(root, args)? }
+    if verb == "status" { return git_text(root, ["status", "--short", "--branch", "--untracked-files=all"])? }
+    if verb == "show" || verb == "restore" {
+        git_path(args[2])?
+        if verb == "show" { return git_show(root, args[1], args[2])? }
+        return git_restore(GitRepo { root: root.clone(), dir: dir.clone() }, args[1], args[2])?
+    }
+    let at: u64 = if verb == "commit" { 2 } else { 1 }
+    let path = if n > at { args[at].clone() } else { "." }
+    if n > at { git_path(path)? }
+    if verb == "commit" { return git_commit(GitRepo { root: root.clone(), dir: dir.clone() }, args[1], path)? }
+    if verb == "diff" { return git_diff(root, path)? }
+    if !git_born(root)? { return "No versions yet." }
+    git_text(root, ["log", "--no-show-signature", "--max-count=100", "--date=iso", "--format=%h  %ad  %an  %s", "--", path.clone()])?
+}
+
+priv fn git_usage() -> str {
+    "Usage: git init | status | diff [path] | log [path] | show <rev> <path> | restore <rev> <path> | commit <message> [path] | ignore [type <extension> | folder <path> | size <bytes> | refresh | clear]"
+}
+
+// env(1) drops inherited Git redirection. Hooks, signing prompts, external
+// diff programs, background maintenance and every network transport stay off.
+priv fn git_run(root: str, args: Vec<str>, index: str = "") -> GitRun needs { std.sys.Process } fails { GitFail } {
+    let cmd = std.sys.command("/usr/bin/env")
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS", "GIT_ATTR_SOURCE", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] {
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, name)
+    }
+    for pair in ["LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_LITERAL_PATHSPECS=1", "GIT_EDITOR=true"] { std.sys.arg(mut cmd, pair) }
+    if !index.is_empty() { std.sys.arg(mut cmd, "GIT_INDEX_FILE=$index") }
+    std.sys.arg(mut cmd, "git")
+    std.sys.arg(mut cmd, "--no-pager")
+    for pair in ["core.hooksPath=/dev/null", "core.fsmonitor=false", "core.quotePath=false", "color.ui=false", "gc.auto=0", "maintenance.auto=false", "advice.defaultBranchName=false"] {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, pair)
+    }
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, root)
+    std.sys.timeout(mut cmd, 300_000_000_000)
+    let r = try { std.sys.run_bytes(cmd, 0)? } catch { std.sys.IoError { kind, .. } => fail GitFail { message: "Git could not run: ${std.sys.IoKind.message(kind)}" } }
+    if r.timed_out { fail GitFail { message: "Git took longer than five minutes and was stopped." } }
+    if r.truncated { fail GitFail { message: "Git output is too large to show." } }
+    GitRun { ok: r.status == std.sys.Exit.Code { code: 0 }, err: std.text.from_utf8_lossy(r.stderr).trim(), out: r.stdout.clone() }
+}
+priv fn git_bytes(root: str, args: Vec<str>, index: str = "") -> Vec<u8> needs { std.sys.Process } fails { GitFail } {
+    let r = git_run(root, args, index)?
+    if !r.ok { fail GitFail { message: if r.err.is_empty() { "Git ${args[0]} failed." } else { r.err.clone() } } }
+    r.out.clone()
+}
+priv fn git_text(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { GitFail } {
+    std.text.trim_end(std.text.from_utf8_lossy(git_bytes(root, args)?))
+}
+// NUL-separated paths must be exact, so lossy decoding is not acceptable here.
+priv fn git_items(bytes: Vec<u8>) -> Vec<str> fails { GitFail } {
+    let text = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail GitFail { message: "A file name in this vault is not UTF-8." } }
+    let items = text.split("\0")
+    let _ = items.pop() ?? ""
+    items
+}
+
+// Returns the git directory. Fails unless the vault is exactly the top of a work tree.
+priv fn git_repo(root: str) -> str needs { std.sys.Process } fails { GitFail } {
+    let r = git_run(root, ["rev-parse", "--is-inside-work-tree", "--show-prefix", "--absolute-git-dir"])?
+    if !r.ok {
+        if r.err.contains("not a git repository") { fail GitFail { message: "This vault has no Git repository. Run git init first." } }
+        fail GitFail { message: r.err.clone() }
+    }
+    let lines = std.text.from_utf8_lossy(r.out).split("\n")
+    if lines.len() < 3 || lines[0] != "true" { fail GitFail { message: "The vault is not a Git work tree." } }
+    if !lines[1].is_empty() { fail GitFail { message: "The vault is inside another Git repository. Hematite only works with a repository whose root is the vault." } }
+    lines[2].clone()
+}
+priv fn git_init(root: str) -> str needs { std.sys.Process } fails { GitFail } {
+    let r = git_run(root, ["rev-parse", "--git-dir"])?
+    if r.ok {
+        let _ = git_repo(root)?
+        return "This vault already has a Git repository."
+    }
+    if !r.err.contains("not a git repository") { fail GitFail { message: r.err.clone() } }
+    let _ = git_bytes(root, ["init", "--quiet"])?
+    let _ = git_repo(root)?
+    "Created a Git repository in $root"
+}
+priv fn git_born(root: str) -> bool needs { std.sys.Process } fails { GitFail } {
+    git_run(root, ["rev-parse", "--verify", "--quiet", "HEAD"])?.ok
+}
+
+priv fn git_path(path: str) fails { GitFail } {
+    let bad = path.is_empty() || path.starts_with("/") || path.contains("\0")
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." || std.text.lower(part) == ".git" { bad = true }
+    }
+    if bad { fail GitFail { message: "Use a path relative to the vault, without '.', '..' or .git: $path" } }
+}
+priv fn git_commit_id(root: str, rev: str) -> str needs { std.sys.Process } fails { GitFail } {
+    let r = git_run(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", "$rev^{commit}"])?
+    if rev.is_empty() || !r.ok { fail GitFail { message: "Unknown version: $rev" } }
+    std.text.from_utf8_lossy(r.out).trim()
+}
+priv fn git_blob(root: str, rev: str, path: str) -> Vec<u8> needs { std.sys.Process } fails { GitFail } {
+    let id = git_commit_id(root, rev)?
+    for item in git_items(git_bytes(root, ["ls-tree", "-z", id, "--", path.clone()])?)? {
+        let tab = item.find("\t") ?? continue
+        if item[tab + 1..item.len()] != path { continue }
+        let meta = item[0..tab].clone().split(" ")
+        if meta[0] != "100644" && meta[0] != "100755" { fail GitFail { message: "Not a regular file in $rev: $path" } }
+        return git_bytes(root, ["cat-file", "blob", meta[2].clone()])?
+    }
+    fail GitFail { message: "$path does not exist in $rev." }
+}
+priv fn git_show(root: str, rev: str, path: str) -> str needs { std.sys.Process } fails { GitFail } {
+    let bytes = git_blob(root, rev, path)?
+    try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail GitFail { message: "$path is not a text file in $rev." } }
+}
+
+priv fn git_untracked(root: str, path: str) -> Vec<str> needs { std.sys.Process } fails { GitFail } {
+    git_items(git_bytes(root, ["ls-files", "-z", "--others", "--exclude-standard", "--", path.clone()])?)?
+}
+priv fn git_diff(root: str, path: str) -> str needs { std.sys.Process } fails { GitFail } {
+    let base = if git_born(root)? { "HEAD" } else { git_text(root, ["hash-object", "-t", "tree", "/dev/null"])? }
+    let text = git_text(root, ["diff", "--no-ext-diff", "--no-textconv", base, "--", path.clone()])?
+    for name in git_untracked(root, path)? {
+        if !text.is_empty() { text.push("\n") }
+        text.push("New file: $name")
+    }
+    if text.is_empty() { "No changes." } else { text }
+}
+
+priv fn git_commit(repo: GitRepo, message: str, path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { GitFail } {
+    let root = repo.root
+    let dir = repo.dir
+    if message.trim().is_empty() || message.contains("\0") { fail GitFail { message: "Write a version message." } }
+    let _ = git_refresh(root)?
+    let dirty = false
+    for item in git_items(git_bytes(root, ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", path.clone()])?)? {
+        let code = item[0..2]
+        let name = item[3..item.len()]
+        if code == "??" { continue }
+        if code == "DD" || code == "AA" || code.contains("U") { fail GitFail { message: "Resolve the merge conflict first: $name" } }
+        if !code.contains(" ") { fail GitFail { message: "$name has staged changes that differ from the file on disk. Commit or unstage them with Git first." } }
+        if path != "." && code == "D " && git_file(root, name)?.is_some() { fail GitFail { message: "$name is staged for removal from Git but still on disk. Commit without a path to keep that." } }
+        dirty = true
+    }
+    // Nested repositories are listed with a trailing slash. They are left alone.
+    let fresh = ""
+    for name in git_untracked(root, path)? {
+        if !name.ends_with("/") { fresh.push("$name\0") }
+    }
+    if !dirty && fresh.is_empty() {
+        if path != "." && git_bytes(root, ["ls-files", "-z", "--", path.clone()])?.is_empty() {
+            let hidden = git_bytes(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", path.clone()])?
+            fail GitFail { message: if hidden.is_empty() { "No file to commit at $path" } else { "$path is ignored. Run git ignore to see the rules." } }
+        }
+        return "Nothing to commit."
+    }
+    let list = "$dir/hematite-paths-${std.sys.Process.pid()}"
+    if !fresh.is_empty() { git_write(list, std.bytes.of_str(fresh))? }
+    let done = try {
+        // Marking new files lets commit take them. Until it succeeds the rest of the index stays as it was.
+        if !fresh.is_empty() { let _ = git_bytes(root, ["add", "--intent-to-add", "--pathspec-from-file=$list", "--pathspec-file-nul"])? }
+        let how: Vec<str> = ["commit", "--quiet", "--no-verify", "--no-gpg-sign", "--cleanup=whitespace", "--message=$message"]
+        if path == "." { how.push("--all") } else { for a in ["--only", "--", path.clone()] { how.push(a.clone()) } }
+        let _ = git_bytes(root, how)?
+        ""
+    } catch { GitFail { message: why } => "Not committed. $why" }
+    if !fresh.is_empty() {
+        if !done.is_empty() {
+            let undo = git_run(root, ["reset", "--quiet", "--pathspec-from-file=$list", "--pathspec-file-nul"])?
+            if !undo.ok { done.push("\nNew files are still marked in the index: ${undo.err}") }
+        }
+        std.sys.Fs.remove(list) ?? {}
+    }
+    if !done.is_empty() { fail GitFail { message: done } }
+    git_text(root, ["log", "-1", "--no-show-signature", "--format=Committed %h: %s"])?
+}
+
+priv fn git_write(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { GitFail } {
+    try {
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.write(path, bytes)?
+        } else {
+            let file = std.sys.AtomicFile.create(path, 420)?
+            try { file.write_all(bytes)? } catch { std.sys.IoError { kind, path: at } => {
+                file.abort()
+                fail std.sys.io(kind, at)
+            } }
+            file.commit()?
+        }
+    } catch { std.sys.IoError { kind, .. } => fail GitFail { message: "Could not write $path: ${std.sys.IoKind.message(kind)}" } }
+}
+// .None when nothing stands at the path. Links and folders are never followed or replaced.
+priv fn git_file(root: str, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { GitFail } {
+    let parts = path.split("/")
+    let full = root.clone()
+    for i in 0..parts.len() {
+        full.push("/${parts[i]}")
+        let there = try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => fail GitFail { message: "Cannot read $full" } }
+        if !there { return .None }
+        let stat = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => fail GitFail { message: "Cannot read $full" } }
+        let last = i + 1 == parts.len()
+        if last && stat.kind is .File { return .Some(stat) }
+        if last || !(stat.kind is .Dir) { fail GitFail { message: "$path is not a regular file inside the vault." } }
+    }
+    .None
+}
+priv fn git_read(full: str) -> Vec<u8> needs { std.sys.Fs } fails { GitFail } {
+    try { std.sys.Fs.read(full)? } catch { std.sys.IoError { kind, .. } => fail GitFail { message: "Cannot read $full: ${std.sys.IoKind.message(kind)}" } }
+}
+
+// The current file is first kept as its own commit under refs/hematite/backup, so
+// the same command undoes a restore. The index and branch are not touched.
+priv fn git_restore(repo: GitRepo, rev: str, path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { GitFail } {
+    let root = repo.root
+    let dir = repo.dir
+    let want = git_blob(root, rev, path)?
+    let attrs = git_items(git_bytes(root, ["check-attr", "-z", "filter", "working-tree-encoding", "--", path.clone()])?)?
+    if attrs.len() != 6 || attrs[2] != "unspecified" || attrs[5] != "unspecified" { fail GitFail { message: "$path uses a Git filter such as LFS. Restore it with Git itself." } }
+    let full = "$root/$path"
+    let stat = git_file(root, path)?
+    let undo = "It did not exist before, so delete it to undo."
+    if stat is .Some(now) {
+        let old = git_read(full)?
+        if old == want { return "$path already matches $rev." }
+        let id = git_text(root, ["hash-object", "-w", "--no-filters", "--", path.clone()])?
+        let mode = if now.mode & 73u16 != 0u16 { "100755" } else { "100644" }
+        let index = "$dir/hematite-index-${std.sys.Process.pid()}"
+        std.sys.Fs.remove(index) ?? {}
+        let tree = try {
+            let _ = git_bytes(root, ["update-index", "--add", "--cacheinfo", mode, id, path.clone()], index)?
+            std.text.from_utf8_lossy(git_bytes(root, ["write-tree"], index)?).trim()
+        } catch { GitFail { message } => {
+            std.sys.Fs.remove(index) ?? {}
+            fail GitFail { message: message.clone() }
+        } }
+        std.sys.Fs.remove(index) ?? {}
+        let keep = git_text(root, ["-c", "user.name=Hematite", "-c", "user.email=hematite@localhost", "commit-tree", "--no-gpg-sign", "-m", "Before restoring $path", tree])?
+        let _ = git_bytes(root, ["update-ref", "refs/hematite/backup/$keep", keep.clone()])?
+        if git_read(full)? != old || git_blob(root, keep, path)? != old { fail GitFail { message: "$path changed while restoring. Nothing was replaced." } }
+        undo = "Undo: git restore $keep $path"
+    } else {
+        let parent = std.path.parent(full) ?? root
+        try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => fail GitFail { message: "Cannot create $parent" } }
+    }
+    git_write(full, want)?
+    "Restored $path from $rev. $undo"
+}
+
+priv fn git_ignore(root: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { GitFail } {
+    let n = args.len()
+    let what = if n > 1 { args[1].clone() } else { "" }
+    if n == 1 { return git_rules_text(root)? }
+    if n == 2 && what == "refresh" { return git_refresh(root)? }
+    if n == 2 && what == "clear" {
+        let (rules, own) = git_rules(root)?
+        if rules.size == 0 && rules.types.is_empty() && rules.folders.is_empty() { return "No Hematite ignore rules to clear." }
+        git_save(root, GitRules { types: [], folders: [], large: [] }, own)?
+        return "Cleared Hematite ignore rules. Handwritten rules are unchanged."
+    }
+    if n != 3 { fail GitFail { message: git_usage() } }
+    let (rules, own) = git_rules(root)?
+    let value = args[2].clone()
+    if what == "type" {
+        while value.starts_with(".") { value = value[1..value.len()].clone() }
+        git_type(value)?
+        if !rules.types.contains(value) { rules.types.push(value.clone()) }
+    } else if what == "folder" {
+        if value.ends_with("/") { value = value[0..value.len() - 1].clone() }
+        git_folder(value)?
+        if !rules.folders.contains(value) { rules.folders.push(value.clone()) }
+    } else if what == "size" {
+        rules.size = git_size(value)?
+    } else { fail GitFail { message: git_usage() } }
+    git_save(root, rules, own)?
+    let _ = git_refresh(root)?
+    "Ignoring $what $value. Files already in Git stay versioned."
+}
+priv fn git_type(value: str) fails { GitFail } {
+    let ok = !value.is_empty()
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 43 || b == 46 || b >= 128) { ok = false }
+    }
+    if !ok { fail GitFail { message: "Use a plain file extension such as pdf." } }
+}
+priv fn git_folder(value: str) fails { GitFail } {
+    git_path(value)?
+    if value.contains("\n") || value.contains("\r") { fail GitFail { message: "Folder names with line breaks are not supported." } }
+}
+priv fn git_size(value: str) -> u64 fails { GitFail } {
+    let size = std.num.parse_u64(value) ?? 0
+    if size == 0 { fail GitFail { message: "Size must be a whole number of bytes above zero." } }
+    size
+}
+
+// Splits .gitignore into the managed rules and everything handwritten, byte for byte.
+priv fn git_rules(root: str) -> (GitRules, str) needs { std.sys.Fs } fails { GitFail } {
+    let rules = GitRules { types: [], folders: [], large: [] }
+    if git_file(root, ".gitignore")? is .None { return (rules, "") }
+    let bytes = git_read("$root/.gitignore")?
+    let text = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail GitFail { message: ".gitignore is not UTF-8, so Hematite will not edit it." } }
+    let own = ""
+    let closing = ""
+    let seen: u64 = 0
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let raw = lines[i]
+        let line = raw.replace("\r", "")
+        let marker = line.replace("\u{feff}", "")
+        let legacy = marker.starts_with("# spicule:begin")
+        if legacy || marker.starts_with("# hematite:begin") {
+            if raw.starts_with("\u{feff}") { own.push("\u{feff}") }
+            seen += 1
+            if seen > 1 { fail GitFail { message: git_broken() } }
+            closing = if legacy { "# spicule:end" } else { GIT_END }
+        } else if line == GIT_END || line == "# spicule:end" {
+            if line != closing { fail GitFail { message: git_broken() } }
+            closing = ""
+        } else if !closing.is_empty() {
+            if line.starts_with("# type ") {
+                let value = line[7..line.len()].clone()
+                git_type(value)?
+                rules.types.push(value)
+            } else if line.starts_with("# folder ") {
+                let value = line[9..line.len()].clone()
+                git_folder(value)?
+                rules.folders.push(value)
+            } else if line.starts_with("# size ") {
+                rules.size = git_size(line[7..line.len()].clone())?
+            } else if line.starts_with("/") && !line.ends_with("/") {
+                rules.large.push(line.clone())
+            }
+        } else {
+            own.push(raw)
+            if i + 1 < lines.len() { own.push("\n") }
+        }
+    }
+    if !closing.is_empty() { fail GitFail { message: git_broken() } }
+    (rules, own)
+}
+priv fn git_broken() -> str { "The managed block in .gitignore is damaged. Check that the begin and end markers match." }
+
+// The block goes first, so any handwritten rule, including !exceptions, wins.
+priv fn git_save(root: str, rules: GitRules, own: str) needs { std.sys.Fs } fails { GitFail } {
+    let block = ""
+    if rules.size > 0 || !rules.types.is_empty() || !rules.folders.is_empty() {
+        block.push("$GIT_BEGIN\n")
+        if rules.size > 0 { block.push("# size ${rules.size}\n") }
+        for line in rules.large { block.push("$line\n") }
+        for value in rules.types { block.push("# type $value\n*.$value\n") }
+        for value in rules.folders { block.push("# folder $value\n${git_pattern(value)}/\n") }
+        block.push("$GIT_END\n")
+    }
+    let mark = if own.starts_with("\u{feff}") { "\u{feff}" } else { "" }
+    let text = "$mark$block${own[mark.len()..own.len()]}"
+    let full = "$root/.gitignore"
+    let there = git_file(root, ".gitignore")? is .Some(_)
+    if text.is_empty() && there {
+        try { std.sys.Fs.remove(full)? } catch { std.sys.IoError { .. } => fail GitFail { message: "Cannot remove the empty .gitignore." } }
+        return
+    }
+    let bytes = std.bytes.of_str(text)
+    if text.is_empty() || (there && git_read(full)? == bytes) { return }
+    git_write(full, bytes)?
+}
+priv fn git_pattern(path: str) -> str {
+    let s = path.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?").replace("[", "\\[")
+    // A line break cannot be written in .gitignore. ? matches exactly one character.
+    s = s.replace("\n", "?").replace("\r", "?")
+    if s.ends_with(" ") { s = s.replace(" ", "\\ ") }
+    "/$s"
+}
+
+// Size has no gitignore syntax, so each large untracked file gets its own line.
+priv fn git_refresh(root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { GitFail } {
+    let (rules, own) = git_rules(root)?
+    if rules.size == 0 { return "No size rule to refresh." }
+    // Un-ignore the lines from last time, then list again. Files that another rule
+    // ignores, and everything inside ignored folders, are skipped without a visit.
+    let args: Vec<str> = ["ls-files", "-z", "--others", "--exclude-standard"]
+    for line in rules.large { args.push("--exclude=!$line") }
+    rules.large = []
+    for path in git_items(git_bytes(root, args)?)? {
+        if path == ".gitignore" || path.ends_with("/") { continue }
+        let stat = try { std.sys.Fs.lstat("$root/$path")? } catch { std.sys.IoError { .. } => continue }
+        if stat.kind is .File && stat.len > rules.size { rules.large.push(git_pattern(path)) }
+    }
+    git_save(root, rules, own)?
+    "${rules.large.len()} files over ${rules.size} bytes are ignored."
+}
+priv fn git_rules_text(root: str) -> str needs { std.sys.Fs } fails { GitFail } {
+    let (rules, own) = git_rules(root)?
+    let text = ""
+    for value in rules.types { text.push("type $value\n") }
+    for value in rules.folders { text.push("folder $value\n") }
+    if rules.size > 0 { text.push("size ${rules.size}\n") }
+    for line in rules.large { text.push("  $line\n") }
+    if !own.trim().is_empty() { text.push("Handwritten rules:\n$own") }
+    if text.is_empty() { "No ignore rules." } else { std.text.trim_end(text) }
+}

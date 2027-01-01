@@ -1,0 +1,10 @@
+{
+  // One Worker, one R2 bucket. Set SYNC_TOKEN with `wrangler secret put SYNC_TOKEN`.
+  "name": "hematite-sync",
+  "main": "worker.js",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "send_metrics": false,
+  "r2_buckets": [{ "binding": "NOTES", "bucket_name": "hematite-notes" }]
+}

@@ -1,0 +1,211 @@
+namespace hematite
+
+// Keep the original text for a rollback. A move cannot clobber an existing
+// path and never rewrites an unresolved reference or a fenced example.
+@derive(std.Json)
+pub struct LinkEdit {
+    pub path: str
+    pub was: str
+    pub body: str
+}
+@derive(std.Json)
+pub struct MovePlan {
+    pub error: str
+    pub edits: Vec<LinkEdit>
+}
+priv fn after_move(path: str, old: str, dest: str) -> str {
+    if path == old { dest.clone() } else { path.clone() }
+}
+priv fn retarget(mut pane: Pane, old: str, dest: str) {
+    if one(pane.kind, "note graph") && pane.target == old { pane.target = dest.clone() }
+    if pane.context == old { pane.context = dest.clone() }
+}
+priv fn relocate_text(note: Note, notes: Vec<Note>, old: str, dest: str, ids: Map<str, u64>, next: Map<str, u64>) -> (bool, str) {
+    let origin = after_move(note.path, old, dest)
+    let out = ""
+    let fenced = ""
+    let first = true
+    for line in note.text.split("\n") {
+        if !first { out.push("\n") }
+        first = false
+        let in_code = !fenced.is_empty()
+        fenced = next_fence(line, fenced)
+        if in_code || !fenced.is_empty() { out.push(line); continue }
+        let start: u64 = 0
+        while start < line.len() {
+            let at = next_wiki(line, start)
+            if at == line.len() { break }
+            let right = line.find_from("]]", at + 2) ?? break
+            let raw = line[at + 2..right].clone()
+            let target = raw.split("|")[0].split("#")[0]
+            let key = target.trim()
+            let id = link_id(ids, note.path, key, notes.len())
+            out.push(line[start..at + 2].clone())
+            if key.is_empty() || id >= notes.len() || link_id(next, origin, key, notes.len()) == id {
+                out.push(raw)
+            } else {
+                let p = after_move(notes[id].path, old, dest)
+                let changed = if std.text.lower(key).ends_with(".md") { p.clone() } else { p[0..p.len() - 3].clone() }
+                if link_id(next, origin, changed, notes.len()) != id { return (false, "Cannot preserve [[$key]] in ${note.path}. Choose a different path.") }
+                out.push(changed)
+                out.push(raw[target.len()..raw.len()].clone())
+            }
+            out.push("]]")
+            start = right + 2
+        }
+        out.push(line[start..line.len()].clone())
+    }
+    (true, out)
+}
+// What a move changes in other notes. Paths are the ones after the move. The
+// Mac and the iPhone both follow this and do their own file work.
+priv fn plan_move(m: Model, i: u64, dest: str) -> MovePlan {
+    let plan = MovePlan { error: "", edits: [] }
+    if dest.contains("#") || dest.contains("|") || dest.contains("[") || dest.contains("]") {
+        plan.error = "A note name cannot contain # | [ or ]."
+        return plan
+    }
+    let src = m.notes[i].path
+    let moved: Vec<Note> = []
+    for n in m.notes { moved.push(Note { path: after_move(n.path, src, dest), ..n.clone() }) }
+    let ids = index_paths(m.notes)
+    let next = index_paths(moved)
+    for n in m.notes {
+        if n.links.is_empty() { continue }
+        let (ok, text) = relocate_text(n, m.notes, src, dest, ids, next)
+        if !ok { plan.error = text; return plan }
+        if text != n.text { plan.edits.push(LinkEdit { path: after_move(n.path, src, dest), was: n.text.clone(), body: text }) }
+    }
+    plan
+}
+// Links to one note lead to another instead, with their headings and names kept.
+priv fn repoint_text(note: Note, count: u64, from: u64, dest: str, ids: Map<str, u64>) -> str {
+    let out = ""
+    let fenced = ""
+    let first = true
+    for line in note.text.split("\n") {
+        if !first { out.push("\n") }
+        first = false
+        let in_code = !fenced.is_empty()
+        fenced = next_fence(line, fenced)
+        if in_code || !fenced.is_empty() { out.push(line); continue }
+        let start: u64 = 0
+        while start < line.len() {
+            let at = next_wiki(line, start)
+            if at == line.len() { break }
+            let right = line.find_from("]]", at + 2) ?? break
+            let raw = line[at + 2..right].clone()
+            let target = raw.split("|")[0].split("#")[0]
+            let key = target.trim()
+            out.push(line[start..at + 2].clone())
+            if key.is_empty() || link_id(ids, note.path, key, count) != from { out.push(raw) }
+            else {
+                out.push(dest[0..dest.len() - 3].clone())
+                out.push(raw[target.len()..raw.len()].clone())
+            }
+            out.push("]]")
+            start = right + 2
+        }
+        out.push(line[start..line.len()].clone())
+    }
+    out
+}
+// Puts one note at the end of another. Properties the target lacks come along.
+// The caller removes the first note once every edit is on disk.
+priv fn plan_merge(m: Model, i: u64, j: u64) -> MovePlan {
+    let plan = MovePlan { error: "", edits: [] }
+    if i == j { plan.error = "Choose another note."; return plan }
+    let src = m.notes[i]
+    let dest = m.notes[j]
+    let ids = index_paths(m.notes)
+    let count = m.notes.len()
+    let moved = repoint_text(src, count, i, dest.path, ids)
+    let lines = moved.split("\n")
+    let close = try { base_close(lines)? } catch { BaseBad { .. } => 0 }
+    let body = if close > 0 { std.text.join(lines.slice(close + 1, lines.len()), "\n").trim() } else { moved.trim() }
+    let text = repoint_text(dest, count, i, dest.path, ids)
+    if close > 0 {
+        let known: Vec<str> = []
+        for (key, _) in properties(text) { known.push(std.text.lower(key)) }
+        for (key, value) in properties(src.text) {
+            if known.contains(std.text.lower(key)) { continue }
+            let (ok, next) = property_edit(text, key, value, false)
+            if ok { text = next }
+        }
+    }
+    if !body.is_empty() { text = "${std.text.trim_end(text)}\n\n$body\n" }
+    plan.edits.push(LinkEdit { path: dest.path.clone(), was: dest.text.clone(), body: text })
+    for k in 0..count {
+        if k == i || k == j || m.notes[k].links.is_empty() { continue }
+        let n = m.notes[k]
+        let changed = repoint_text(n, count, i, dest.path, ids)
+        if changed != n.text { plan.edits.push(LinkEdit { path: n.path.clone(), was: n.text.clone(), body: changed }) }
+    }
+    plan
+}
+priv fn disk_matches(root: str, path: str, expected: str) -> bool needs { std.sys.Fs } {
+    if !safe_file(root, path) { return false }
+    let body = std.sys.Fs.read_text("$root/$path") ?? return false
+    body == expected
+}
+priv fn move_file(root: str, src: str, dest: str) -> bool needs { std.sys.Fs, Mac } {
+    if !safe_file(root, src) || !safe_file(root, dest) { return false }
+    let fm = msg(cls("NSFileManager"), "defaultManager")
+    msg(fm, "moveItemAtPath:toPath:error:", ns("$root/$src"), ns("$root/$dest"), 0) != 0
+}
+priv fn move_command(mut m: Model, a: Vec<str>) -> Reply needs { std.sys.Fs, Mac } {
+    let lock = notes_lock(m.dir) ?? return no("Cannot lock the profile.")
+    let r = move_note(mut m, a)
+    std.sys.Fs.Lock.release(move lock)
+    r
+}
+priv fn move_note(mut m: Model, a: Vec<str>) -> Reply needs { std.sys.Fs, Mac } {
+    if a.len() < 3 || a.len() > 4 || (a.len() == 4 && a[3] != "--preview") { return no("Use move note destination [--preview].") }
+    let i = find_note(m.notes, a[1])
+    if i == m.notes.len() { return no("Choose a unique source note.") }
+    let src = m.notes[i].path.clone()
+    let dest = if a[2].ends_with(".md") { a[2].clone() } else { "${a[2]}.md" }
+    let root = m.space.vault.clone()
+    if a[2].trim().is_empty() || !safe_file(root, dest) || !disk_matches(root, src, m.notes[i].text) {
+        return no("Invalid destination or source changed on disk. Reload before moving.")
+    }
+    if (try std.sys.Fs.lstat("$root/$dest")).ok() is .Some(_) { return no("A file already exists at $dest.") }
+    let plan = plan_move(m, i, dest)
+    if !plan.error.is_empty() { return no(plan.error) }
+    let edits = plan.edits
+    let affected: Vec<str> = []
+    for edit in edits {
+        let before = after_move(edit.path, dest, src)
+        if !disk_matches(root, before, edit.was) { return no("Reload $before before repairing its links.") }
+        affected.push(before)
+    }
+    let data = "{\"source\":${std.json.encode(src)},\"destination\":${std.json.encode(dest)},\"linkEdits\":${std.json.encode(affected)}}"
+    if a.len() == 4 { return yes("Move to $dest and update links in ${edits.len()} notes", data) }
+    if !mkdirs(parent("$root/$dest")) || !move_file(root, src, dest) { return no("Cannot move $src to $dest.") }
+    let error = ""
+    let done: u64 = 0
+    for edit in edits {
+        if !disk_matches(root, edit.path, edit.was) || !atomic("$root/${edit.path}", edit.body) { error = "Cannot update ${edit.path}."; break }
+        done += 1
+    }
+    if error.is_empty() && !load_notes(mut m, root) { error = "Cannot reindex notes." }
+    if error.is_empty() {
+        retarget(mut m.space.left, src, dest)
+        retarget(mut m.space.right, src, dest)
+        for k in 0..m.space.pins.len() {
+            if m.space.pins[k] == src { m.space.pins[k] = dest.clone() }
+        }
+        let saved = persist(mut m)
+        if saved.ok { return yes("Moved to $dest", data) }
+        error = saved.message.clone()
+    }
+    for k in 0..done {
+        let edit = edits[k]
+        if !disk_matches(root, edit.path, edit.body) || !atomic("$root/${edit.path}", edit.was) {
+            error.push(" Inspect ${edit.path} after rollback.")
+        }
+    }
+    if !move_file(root, dest, src) { error.push(" Inspect $dest. Could not restore the old path.") }
+    let _ = load_notes(mut m, root)
+    no(error)
+}

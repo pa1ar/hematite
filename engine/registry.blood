@@ -1,0 +1,195 @@
+namespace hematite
+
+// Both discovery surfaces use these records. The syntax is argv, never shell code.
+@derive(std.Json)
+pub struct Spec {
+    pub id: str
+    pub label: str
+    pub parameters: str = ""
+    pub keys: str = ""
+    pub live: bool = false
+}
+priv fn spec(id: str, label: str, args: str = "", live: bool = false, keys: str = "") -> Spec {
+    Spec { id: id.clone(), label: label.clone(), parameters: args.clone(), keys: keys.clone(), live }
+}
+priv fn registry() -> Vec<Spec> {
+    [
+        spec("batch", "Run a JSON list of commands", "json"),
+        spec("window", "Inspect or resize the window", "[width height]", true),
+        spec("custom", "List custom commands"),
+        spec("run", "Run a custom command", "id [parameters]"),
+        spec("new", "New note", "path [text]", false, "⌘N"),
+        spec("move", "Move or rename note", "note destination [--preview]"),
+        spec("daily", "Open daily note", "", false, "⌘D"),
+        spec("quick", "Find notes by name", "[query]", false, "⌘O"),
+        spec("search", "Search vault", "[text]", false, "⌘F"),
+        spec("open", "Open note", "path [left|right] [--keep-view]"),
+        spec("split", "Split editor", "[note or URL]", false, "⌘\\"),
+        spec("web", "Open web page", "URL [left|right]"),
+        spec("mode source", "Source mode", "[left|right]", false, "⌘1"),
+        spec("mode live", "Live preview", "[left|right]", false, "⌘2"),
+        spec("mode reading", "Reading view", "[left|right]", false, "⌘3"),
+        spec("graph", "Graph view", "[local|all] [query]", false, "⌘G"),
+        spec("graph local", "Open local graph in editor pane", "[query]"),
+        spec("base open", "Open Base", "[file.base]"),
+        spec("navigator", "Notebook Navigator", "[folder or #tag]"),
+        spec("dock show files", "File explorer"),
+        spec("dock show properties", "Note properties"),
+        spec("dock show links", "Backlinks and outgoing links"),
+        spec("dock show local-graph", "Local graph in sidebar", "[left|right]"),
+        spec("dock page local-graph", "Change local graph page", "number"),
+        spec("dock data local-graph", "Read local graph sidebar"),
+        spec("dock show outline", "Note outline"),
+        spec("dock show git", "Git history"),
+        spec("property set", "Set note property", "key value [note]"),
+        spec("property remove", "Remove note property", "key [note]"),
+        spec("pin", "Pin or unpin note", "[note]"),
+        spec("settings", "Settings", "", false, "⌘,"),
+        spec("theme", "Change theme", std.text.join(theme_names(), "|")),
+        spec("css", "Live CSS", "[stylesheet]"),
+        spec("set", "Set preference", "key value"),
+        spec("swap", "Swap panes"),
+        spec("close", "Close pane", "[left|right]"),
+        spec("focus", "Focus pane", "left|right"),
+        spec("ratio", "Set split percentage", "30..70"),
+        spec("dock toggle", "Toggle sidebar", "left|right"),
+        spec("dock move", "Move side tab", "tab left|right [index]"),
+        spec("dock hide", "Hide sidebar", "left|right"),
+        spec("dock remove", "Remove side tab", "tab"),
+        spec("dock show", "Show side tab", "tab [left|right]"),
+        spec("filter", "Filter current list", "[text]"),
+        spec("folder", "Fold or expand folder", "path"),
+        spec("page", "Show result page", "number"),
+        spec("scopes", "List navigator folders and tags"),
+        spec("form", "Open command form", "command", true),
+        spec("input", "Fill a panel field", "index text", true),
+        spec("pick", "Choose a panel result", "index", true),
+        spec("submit", "Submit open form", "[values]", true),
+        spec("order", "Sort notes", "name|recent|words"),
+        spec("zoom", "Set pane zoom", "40..250 [left|right]"),
+        spec("address", "Focus web address", "[left|right]", true, "⌘L"),
+        spec("web back", "Web back", "[left|right]", true),
+        spec("web forward", "Web forward", "[left|right]", true),
+        spec("web reload", "Reload web page", "[left|right]", true),
+        spec("web wait", "Wait for page load", "[left|right] [URL-fragment]", true),
+        spec("web read", "Read page text", "[left|right]", true),
+        spec("web links", "List page links", "[left|right]", true),
+        spec("web find", "Find text on web page", "text [left|right]", true),
+        spec("web viewport", "Inspect web pane bounds", "[left|right]", true),
+        spec("web click", "Click inside web page", "x y [left|right]", true),
+        spec("web type", "Enter text in web page", "text [left|right]", true),
+        spec("web key", "Press key in web page", "key [left|right]", true),
+        spec("web status", "Inspect web page", "[left|right]", true),
+        spec("in", "Run in pane", "left|right command"),
+        spec("base list", "List Bases"),
+        spec("base page", "Show table page", "number"),
+        spec("base views", "List table views"),
+        spec("base view", "Select a table view", "name"),
+        spec("base context", "Set the context note for this table", "[note]"),
+        spec("base source", "Edit Base YAML", "[yaml] [expectedYaml]"),
+        spec("base new", "Create Base", "file.base [yaml]"),
+        spec("base filter", "Filter Base", "[query]"),
+        spec("base sort", "Sort Base", "column [asc|desc]"),
+        spec("base rows", "Read table rows", "[file.base]"),
+        spec("graph data", "Read graph nodes and edges", "[local|all] [query]"),
+        spec("template list", "List templates"),
+        spec("template render", "Preview a template", "template [note]"),
+        spec("template new", "New note from template", "template note"),
+        spec("template insert", "Insert a template", "template", true),
+        spec("panel history", "Version history for current note", "", true),
+        spec("plugin list", "Show enabled editor actions"),
+        spec("plugin enable", "Enable Sort and Permute Lines", "path-to-main.js"),
+        spec("plugin disable", "Disable Sort and Permute Lines"),
+        spec("plugin preview", "Preview editor action", "action [first] [last]"),
+        spec("plugin run", "Run editor action", "action [first] [last]"),
+        spec("git init", "Initialize Git in this vault"),
+        spec("git status", "Git status"),
+        spec("git diff", "Show changes", "[path]"),
+        spec("git commit", "Commit local changes", "message [path]"),
+        spec("git log", "Show local history", "[path]"),
+        spec("git show", "Read old version", "revision path"),
+        spec("git restore", "Restore previous version", "revision path"),
+        spec("git ignore", "Show exclusion rules"),
+        spec("git ignore type", "Exclude file type", "extension"),
+        spec("git ignore folder", "Exclude folder", "folder"),
+        spec("git ignore size", "Exclude large files", "bytes"),
+        spec("git ignore refresh", "Refresh size exclusions"),
+        spec("git ignore clear", "Clear managed exclusions"),
+        spec("sync", "Sync now", "[now] [--allow-deletes]"),
+        spec("sync status", "Sync status"),
+        spec("sync pair", "Copy sync setup for iPhone", "[https-address]"),
+        spec("sync setup", "Set up encrypted sync", "endpoint vault [--legacy] --stdin"),
+        spec("sync encrypt", "Upgrade a legacy sync pairing"),
+        spec("sync export", "Save private recovery file", "path.json"),
+        spec("sync join", "Import encrypted sync pairing", "--stdin"),
+        spec("sync watch", "Keep syncing in a terminal", "[seconds]"),
+        spec("sync off", "Turn off sync", "[--forget-key]"),
+        spec("vault", "Open vault", "[directory]"),
+        spec("reload", "Reload notes from disk"),
+        spec("workspace", "Arrange workspace", "[--left target] [--right target] [--create] [--single] [--focus side] [--left-mode mode] [--right-mode mode] [--ratio percent]"),
+        spec("status", "Inspect workspace"),
+        spec("list", "List notes", "[query]"),
+        spec("read", "Read Markdown", "[path]"),
+        spec("write", "Replace note text", "path text [expectedText]"),
+        spec("append", "Append to note", "path text"),
+        spec("property list", "List note properties", "[note]"),
+        spec("links", "Inspect note links", "[note]"),
+        spec("outline", "List headings", "[note]"),
+        spec("follow", "Follow a wiki link", "link"),
+        spec("task", "Toggle task", "line [note]"),
+        spec("goto", "Jump to heading", "heading", true),
+        spec("draft", "Inspect unsaved text", "", true),
+        spec("resolve", "Recover conflicting edit", "copy|reload [new-path]", true),
+        spec("selection", "Get cursor and selected text", "", true),
+        spec("scroll", "Scroll current view", "top|bottom|up|down", true),
+        spec("select-all", "Select all", "", true, "⌘A"),
+        spec("select", "Select text", "start length", true),
+        spec("insert", "Insert at cursor", "text", true),
+        spec("undo", "Undo edit", "", true, "⌘Z"),
+        spec("redo", "Redo edit", "", true, "⇧⌘Z"),
+        spec("copy", "Copy selection", "", true, "⌘C"),
+        spec("cut", "Cut selection", "", true, "⌘X"),
+        spec("paste", "Paste", "", true, "⌘V"),
+        spec("save", "Save changes", "", true, "⌘S"),
+        spec("panel", "Open an interactive desktop panel", "quick|palette|settings|css|dock|bases|base-source|views|context|scopes|order|git|templates|history [query]", true),
+        spec("dismiss", "Dismiss panel", "", true, "Esc"),
+        spec("palette", "Search the command catalog", "[query]", false, "⌘P"),
+        spec("commands", "List commands", "[query]"),
+        spec("ui", "Inspect available controls", "", true),
+        spec("click", "Activate a control", "control-id [revision]", true),
+        spec("capture", "Capture window", "path.png", true),
+        spec("launch", "Show window", "", true),
+        spec("quit", "Close window", "", true, "⌘Q"),
+    ]
+}
+priv fn match_rank(value: str, query: str) -> u64 {
+    let v = std.text.lower(value)
+    let q = std.text.lower(query.trim())
+    if q.is_empty() || v == q { return 0 }
+    if v.starts_with(q) { return 1 }
+    if v.contains(q) { return 2 }
+    let i: u64 = 0
+    for ch in v.chars() {
+        if i >= q.len() { break }
+        let decoded = std.text.decode_char(q, i)
+        if ch == decoded.c { i += decoded.len }
+    }
+    if i == q.len() { 3 } else { 4 }
+}
+priv fn specs(query: str, m: Model) -> Vec<Spec> {
+    let rows: Vec<Spec> = []
+    let all = registry()
+    if m.prefs.linePlugin { for s in sort_specs() { all.push(s.clone()) } }
+    for c in m.custom { all.push(saved_action(c)) }
+    for item in all {
+        if match_rank(item.label, query) < 4 || match_rank(item.id, query) < 4 { rows.push(item.clone()) }
+    }
+    if !query.is_empty() { rows.sort_by_key { s => std.num.min(match_rank(s.label, query), match_rank(s.id, query)) } }
+    rows
+}
+priv fn recognized(a: Vec<str>) -> bool {
+    for s in registry() {
+        if s.id.split(" ")[0] == arg(a, 0) { return true }
+    }
+    false
+}

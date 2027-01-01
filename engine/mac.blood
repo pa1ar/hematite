@@ -1,0 +1,195 @@
+namespace hematite
+
+pub extern service Mac {
+    fn symbol(handle: u64, name: u64) -> u64 = "dlsym"
+    fn put(dst: u64, src: [u8]) -> u64 = "memcpy"
+    @c_symbol("hematite_snapshot")
+    fn completion() -> std.ffi.CFn<SnapshotABI>
+    @c_symbol("hematite_found")
+    fn match_result() -> std.ffi.CFn<SnapshotABI>
+    fn subclass(superclass: u64, name: u64, extra: u64) -> u64 = "objc_allocateClassPair"
+    fn add_method(klass: u64, method: u64, body: u64, types: u64) -> u8 = "class_addMethod"
+    fn register(klass: u64) = "objc_registerClassPair"
+    fn associated(obj: u64, key: u64) -> u64 = "objc_getAssociatedObject"
+    fn associate(obj: u64, key: u64, value: u64, policy: u64) = "objc_setAssociatedObject"
+    @c_symbol("hematite_undo_manager")
+    fn editor_undo() -> std.ffi.CFn<UndoMethodABI>
+    @c_symbol("hematite_vault_changed")
+    fn file_callback() -> std.ffi.CFn<WatchABI>
+    fn watch_create(allocator: u64, callback: u64, context: u64, paths: u64, since: u64, latency: f64, flags: u32) -> u64 = "FSEventStreamCreate"
+    fn watch_queue(stream: u64, queue: u64) = "FSEventStreamSetDispatchQueue"
+    fn watch_start(stream: u64) -> u8 = "FSEventStreamStart"
+    fn watch_stop(stream: u64) = "FSEventStreamStop"
+    fn watch_invalidate(stream: u64) = "FSEventStreamInvalidate"
+    fn watch_release(stream: u64) = "FSEventStreamRelease"
+    fn cls(name: u64) -> u64 = "objc_getClass"
+    fn sel(name: u64) -> u64 = "sel_registerName"
+    fn call(obj: u64, sel: u64, a: u64, b: u64, c: u64, d: u64, x: f64, y: f64, w: f64, h: f64) -> u64 = "objc_msgSend"
+    fn copy(src: u64, mut dst: [u8]) = "bcopy"
+}
+
+priv fn cls(s: str) -> u64 needs { Mac } {
+    provide { std.mem.Arena } {
+        Mac.cls((std.ffi.CStr.from_str(s) ?? return 0).as_ptr())
+    }
+}
+priv fn msg(o: u64, s: str, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0) -> u64 needs { Mac } {
+    provide { std.mem.Arena } {
+        let sel = Mac.sel((std.ffi.CStr.from_str(s) ?? return 0).as_ptr())
+        Mac.call(o, sel, a, b, c, d, x, y, w, h)
+    }
+}
+priv fn ns(s: str) -> u64 needs { Mac } {
+    provide { std.mem.Arena } {
+        msg(cls("NSString"), "stringWithUTF8String:", (std.ffi.CStr.from_str(s) ?? return 0).as_ptr())
+    }
+}
+priv fn string(o: u64) -> str needs { Mac } {
+    let n = msg(o, "lengthOfBytesUsingEncoding:", 4)
+    let bytes: Vec<u8> = Vec.filled(n, 0)
+    Mac.copy(msg(o, "UTF8String"), mut bytes)
+    std.text.from_utf8(bytes) ?? ""
+}
+// On arm64 the four CGRect doubles travel in d0...d3 independently of x2...x5.
+// Only selectors with pointer/integer or void results are used.
+priv fn box(o: u64, x: f64, y: f64, w: f64, h: f64) needs { Mac } {
+    let _ = msg(o, "setFrame:", 0, 0, 0, 0, x, y, w, h)
+}
+priv fn set(o: u64, s: str, a: u64) needs { Mac } { let _ = msg(o, s, a) }
+priv fn color(r: f64, g: f64, b: f64) -> u64 needs { Mac } {
+    msg(cls("NSColor"), "colorWithSRGBRed:green:blue:alpha:", 0, 0, 0, 0, r, g, b, 1.0)
+}
+priv fn rgb(v: str) -> u64 needs { Mac } { hex(v) }
+priv fn real(o: u64, selector: str, a: f64, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 0.0) needs { Mac } {
+    let _ = msg(o, selector, 0, 0, 0, 0, a, b, c, d)
+}
+priv fn release(v: u64) needs { Mac } { let _ = msg(v, "release") }
+priv fn remove(v: u64) needs { Mac } { let _ = msg(v, "removeFromSuperview") }
+priv fn hide(v: u64, yes: bool) needs { Mac } { set(v, "setHidden:", if yes { 1 } else { 0 }) }
+priv fn font(size: f64, bold: bool = false, family: str = "") -> u64 needs { Mac } {
+    if !family.is_empty() {
+        let custom = msg(cls("NSFont"), "fontWithName:size:", ns(family), 0, 0, 0, size)
+        if custom != 0 { return custom }
+    }
+    msg(cls("NSFont"), if bold { "boldSystemFontOfSize:" } else { "systemFontOfSize:" }, 0, 0, 0, 0, size)
+}
+priv fn bg(o: u64, col: u64) needs { Mac } {
+    set(o, "setWantsLayer:", 1)
+    set(msg(o, "layer"), "setBackgroundColor:", msg(col, "CGColor"))
+}
+priv fn rounded(v: u64, radius: f64) needs { Mac } {
+    set(v, "setWantsLayer:", 1)
+    real(msg(v, "layer"), "setCornerRadius:", radius)
+    set(msg(v, "layer"), "setMasksToBounds:", 1)
+}
+priv fn make(kind: str, x: f64, y: f64, w: f64, h: f64) -> u64 needs { Mac } {
+    msg(msg(cls(kind), "alloc"), "initWithFrame:", 0, 0, 0, 0, x, y, w, h)
+}
+priv fn view(parent: u64, kind: str, x: f64, y: f64, w: f64, h: f64) -> u64 needs { Mac } {
+    let v = make(kind, x, y, w, h)
+    set(parent, "addSubview:", v)
+    release(v)
+    v
+}
+priv fn rect(parent: u64, x: f64, y: f64, w: f64, h: f64, fill: str) -> u64 needs { Mac } {
+    let v = view(parent, "NSView", x, y, w, h)
+    bg(v, hex(fill))
+    v
+}
+priv fn label(p: u64, s: str, x: f64, y: f64, w: f64, size: f64, col: str, bold: bool = false) -> u64 needs { Mac } {
+    let v = msg(cls("NSTextField"), "labelWithString:", ns(s))
+    box(v, x, y, std.num.max(1.0, w), size + 8.0)
+    set(v, "setFont:", font(size, bold))
+    set(v, "setTextColor:", hex(col))
+    set(v, "setLineBreakMode:", 4)
+    set(v, "setToolTip:", ns(s))
+    set(p, "addSubview:", v)
+    v
+}
+priv fn attr(store: u64, key: str, value: u64, at: u64, count: u64) needs { Mac } {
+    if count > 0 && value != 0 { let _ = msg(store, "addAttribute:value:range:", ns(key), value, at, count) }
+}
+priv fn caption(v: u64, s: str, col: str, size: f64, bold: bool = false) needs { Mac } {
+    let a = msg(msg(cls("NSMutableAttributedString"), "alloc"), "initWithString:", ns(s))
+    let n = msg(a, "length")
+    attr(a, "NSColor", hex(col), 0, n)
+    attr(a, "NSFont", font(size, bold), 0, n)
+    set(v, "setAttributedTitle:", a)
+    release(a)
+}
+priv fn symbol(v: u64, symbol_name: str, col: str) needs { Mac } {
+    let image = msg(cls("NSImage"), "imageWithSystemSymbolName:accessibilityDescription:", ns(symbol_name), 0)
+    if image != 0 {
+        set(v, "setImage:", image)
+        set(v, "setImagePosition:", 1)
+        set(v, "setContentTintColor:", hex(col))
+    }
+}
+priv fn pressed(b: u64) -> bool needs { Mac } {
+    if msg(b, "state") == 0 { return false }
+    set(b, "setState:", 0)
+    true
+}
+priv fn snap(v: u64, path: str, w: f64, h: f64) -> bool needs { Mac } {
+    let rep = msg(v, "bitmapImageRepForCachingDisplayInRect:", 0, 0, 0, 0, 0.0, 0.0, w, h)
+    let _ = msg(v, "cacheDisplayInRect:toBitmapImageRep:", rep, 0, 0, 0, 0.0, 0.0, w, h)
+    let data = msg(rep, "representationUsingType:properties:", 4, msg(cls("NSDictionary"), "dictionary"))
+    msg(data, "writeToFile:atomically:", ns(path), 1) != 0
+}
+// KVC boxes NSPoint, NSSize and NSRange. Avoid casting a structure return
+// to the pointer-sized objc_msgSend entry point.
+priv fn components(o: u64, key: str) -> Vec<f64> needs { Mac } {
+    let boxed = msg(o, "valueForKey:", ns(key))
+    let desc = string(msg(boxed, "description"))
+    let numbers: Vec<f64> = []
+    let s = desc.replace("{", " ").replace("}", " ").replace(",", " ")
+    for word in s.split(" ") {
+        if (try std.num.parse_f64(word)).ok() is .Some(n) { numbers.push(n) }
+    }
+    numbers
+}
+priv fn field(parent: u64, hint: str, text: str, x: f64, y: f64, width: f64, t: Theme) -> u64 needs { Mac } {
+    let v = view(parent, "NSTextField", x, y, width, 26.0)
+    set(v, "setBezeled:", 0)
+    set(v, "setDrawsBackground:", 0)
+    set(v, "setTextColor:", hex(t.ink))
+    set(v, "setFont:", font(14.0))
+    set(v, "setPlaceholderString:", ns(hint))
+    set(v, "setStringValue:", ns(text))
+    set(v, "setAccessibilityLabel:", ns(hint))
+    set(msg(v, "cell"), "setUsesSingleLineMode:", 1)
+    set(msg(v, "cell"), "setScrollable:", 1)
+    v
+}
+priv fn scroll(parent: u64, x: f64, y: f64, width: f64, height: f64) -> u64 needs { Mac } {
+    let s = view(parent, "NSScrollView", x, y, width, height)
+    set(s, "setDrawsBackground:", 0)
+    set(s, "setHasVerticalScroller:", 1)
+    set(s, "setAutohidesScrollers:", 1)
+    s
+}
+priv fn scrolled(parent: u64, x: f64, y: f64, width: f64, height: f64, length: f64) -> u64 needs { Mac } {
+    let s = scroll(parent, x, y, width, height)
+    let doc = make("NSView", 0.0, 0.0, width, std.num.max(length, height))
+    set(s, "setDocumentView:", doc)
+    release(doc)
+    real(doc, "scrollPoint:", 0.0, std.num.max(0.0, length - height))
+    doc
+}
+priv fn editor(container: u64, width: f64, height: f64) -> u64 needs { Mac } {
+    let edit = make(editor_class(), 0.0, 0.0, width, height)
+    set(edit, "setRichText:", 0)
+    set(edit, "setDrawsBackground:", 0)
+    set(edit, "setAllowsUndo:", 1)
+    set(edit, "setVerticallyResizable:", 1)
+    set(edit, "setHorizontallyResizable:", 0)
+    set(edit, "setAutoresizingMask:", 2)
+    set(edit, "setAutomaticQuoteSubstitutionEnabled:", 0)
+    set(edit, "setAutomaticDashSubstitutionEnabled:", 0)
+    set(edit, "setAutomaticTextReplacementEnabled:", 0)
+    set(edit, "setAutomaticLinkDetectionEnabled:", 0)
+    set(msg(edit, "textContainer"), "setWidthTracksTextView:", 1)
+    set(container, "setDocumentView:", edit)
+    release(edit)
+    edit
+}

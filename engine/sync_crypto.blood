@@ -1,0 +1,155 @@
+namespace hematite
+
+// Version 2 uses the standard library's AES-256-GCM, HKDF and HMAC. See
+// docs/sync.md for the byte format shared with CryptoKit on the iPhone.
+priv struct VaultKeys {
+    scope: str = ""
+    names: Vec<u8> = []
+    headers: Vec<u8> = []
+    bodies: Vec<u8> = []
+}
+@derive(std.Json)
+pub struct SealedEntry {
+    pub id: str
+    pub version: str
+    pub meta: str
+    // Local only. Always derived again from authenticated metadata.
+    pub generation: u64 = 0
+}
+@derive(std.Json)
+pub struct SealedListing { pub api: u64, pub files: Vec<SealedEntry> }
+
+priv fn bad_seal() -> SyncStop {
+    SyncStop { state: "error", message: "Encrypted sync could not verify a record. Check the pairing and server before trying again." }
+}
+priv fn bad_key() -> SyncStop {
+    SyncStop { state: "setup", message: "Missing or incorrect vault key. Import the original pairing with sync join --stdin." }
+}
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { SyncStop } {
+    std.sys.Random.bytes(n) ?? fail SyncStop { state: "error", message: "Secure randomness is unavailable. Try again." }
+}
+priv fn derive_vault_keys(vault: str, secret: str) -> VaultKeys fails { SyncStop } {
+    if !hex_string(secret, 64) { fail bad_key() }
+    let raw = std.enc.hex_decode_vec(secret) ?? fail bad_key()
+    if raw.len() != 32 { fail bad_key() }
+    let prk = std.crypto.hkdf_sha256_extract(std.bytes.of_str("hematite-sync-v2/$vault"), raw)
+    let id = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("scope"), 32) ?? fail bad_key()
+    VaultKeys {
+        scope: std.enc.hex_str(id)
+        names: std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("names"), 32) ?? fail bad_key()
+        headers: std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("metadata"), 32) ?? fail bad_key()
+        bodies: std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("bodies"), 32) ?? fail bad_key()
+    }
+}
+priv fn sealed_name(keys: VaultKeys, path: str) -> str {
+    std.enc.hex_32(std.crypto.hmac_sha256(keys.names, std.bytes.of_str(path)))
+}
+priv fn seal_data(key: [u8], aad: str, data: [u8]) -> Vec<u8> needs { std.sys.Random } fails { SyncStop } {
+    let nonce = random_bytes(12)?
+    let out = std.bytes.Bytes.with_capacity(data.len() + 28)
+    out.push_bytes(nonce)
+    if (try std.crypto.aes_gcm_seal(key, nonce, std.bytes.of_str(aad), data, mut out)).is_err() { fail bad_seal() }
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn unseal_data(key: [u8], aad: str, data: Vec<u8>) -> Vec<u8> fails { SyncStop } {
+    if data.len() < 28 { fail bad_seal() }
+    let out = std.bytes.Bytes.with_capacity(data.len() - 28)
+    if (try std.crypto.aes_gcm_open(key, data[0..12], std.bytes.of_str(aad), data[12..data.len()], mut out)).is_err() { fail bad_seal() }
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn hex_string(s: str, n: u64) -> bool {
+    if s.len() != n { return false }
+    for i in 0..n { if !std.enc.is_lower_hex_byte(s.byte(i)) { return false } }
+    true
+}
+priv fn composed_path(path: str) -> bool needs { Mac } {
+    string(msg(ns(path), "precomposedStringWithCanonicalMapping")) == path
+}
+priv fn encrypted_path(path: str) -> bool {
+    if !valid_path(path) || !path.ends_with(".md") || path.len() > 900 || path.contains("\\") { return false }
+    for i in 0..path.len() { if path.byte(i) < 32 || path.byte(i) == 127 { return false } }
+    true
+}
+priv fn sealed_record(keys: VaultKeys, path: str, version: str, last: u64, plain: Vec<u8>) -> (SealedEntry, Vec<u8>) needs { std.sys.Random } fails { SyncStop } {
+    if !encrypted_path(path) || last >= 999999999999 { fail bad_seal() }
+    let id = sealed_name(keys, path)
+    let generation = last + 1
+    let record = "$generation\n$version\n$path"
+    let header = seal_data(keys.headers, "${keys.scope}/$id", std.bytes.of_str(record))?
+    let meta = std.enc.base64_str(header, .Standard)
+    let bytes = seal_data(keys.bodies, "${keys.scope}/$id/$meta", plain)?
+    (SealedEntry { id, version: digest(bytes), meta, generation }, bytes)
+}
+priv fn open_header(keys: VaultKeys, mut entry: SealedEntry) -> NoteVersion fails { SyncStop } {
+    if !hex_string(entry.id, 64) || !hex_string(entry.version, 32) || entry.meta.len() > 2048 { fail bad_seal() }
+    let cipher = std.enc.base64_decode_vec(std.bytes.of_str(entry.meta), .Standard) ?? fail bad_seal()
+    if std.enc.base64_str(cipher, .Standard) != entry.meta { fail bad_seal() }
+    let raw = unseal_data(keys.headers, "${keys.scope}/${entry.id}", cipher)?
+    let fields = (std.text.from_utf8(raw) ?? fail bad_seal()).split("\n")
+    if fields.len() != 3 || !encrypted_path(fields[2]) || sealed_name(keys, fields[2]) != entry.id { fail bad_seal() }
+    let generation = std.num.parse_u64(fields[0]) ?? fail bad_seal()
+    if generation == 0 || generation > 999999999999 { fail bad_seal() }
+    entry.generation = generation
+    let deleted = fields[1] == "-"
+    if !deleted && !hex_string(fields[1], 32) { fail bad_seal() }
+    NoteVersion { path: fields[2].clone(), version: if deleted { entry.version.clone() } else { fields[1].clone() }, deleted }
+}
+priv fn open_body(keys: VaultKeys, e: SealedEntry, data: Vec<u8>) -> Vec<u8> fails { SyncStop } {
+    if data.len() > 8388608 + 28 { fail bad_seal() }
+    unseal_data(keys.bodies, "${keys.scope}/${e.id}/${e.meta}", data)?
+}
+
+priv fn sealed_table(records: Vec<SealedEntry>) -> Map<str, SealedEntry> {
+    let table = Map.new<str, SealedEntry>()
+    for record in records { table.insert(record.id.clone(), record.clone()) }
+    table
+}
+// No plan (including a local erase) may run until the entire listing verifies.
+// A previously observed generation may neither disappear nor go backwards.
+priv fn accept_listing(keys: VaultKeys, text: str, mut memory: SyncMemory) needs { Mac } fails { SyncStop } {
+    let listing = std.json.decode<SealedListing>(text) ?? fail bad_seal()
+    if listing.api != 2 { fail bad_seal() }
+    let previous = sealed_table(memory.sealed)
+    let seen = Set.new<str>()
+    let versions: Vec<NoteVersion> = []
+    for i in 0..listing.files.len() {
+        let rec = listing.files[i].clone()
+        if seen.contains(rec.id) { fail bad_seal() }
+        seen.insert(rec.id.clone())
+        let note = open_header(keys, mut rec)?
+        if !composed_path(note.path) { fail bad_seal() }
+        if previous.get_view(rec.id) is .Some(old) {
+            // The server ETag can change when a corrupt body is repaired. Pin
+            // the authenticated metadata, never that unauthenticated ETag.
+            if rec.generation < old.generation || (rec.generation == old.generation && rec.meta != old.meta) { fail bad_seal() }
+        }
+        listing.files[i].generation = rec.generation
+        versions.push(note)
+    }
+    for old in memory.sealed {
+        if !seen.contains(old.id) { fail SyncStop { state: "error", message: "Encrypted records are missing. Check the server and recover from a trusted copy." } }
+    }
+    memory.remote = versions
+    memory.sealed = listing.files.clone()
+}
+
+@derive(std.Json)
+pub struct StoredVersion { pub version: str }
+priv fn sealed_transfer(keys: VaultKeys, records: Map<str, SealedEntry>, step: SyncStep, plain: Vec<u8>, file: str) -> Transfer needs { std.sys.Random, std.sys.Fs } fails { SyncStop } {
+    let id = sealed_name(keys, step.path)
+    let old = records.get_cloned(id)
+    if step.expect.is_empty() != old.is_none() { fail bad_seal() }
+    if step.op != "push" && step.op != "retire" {
+        return Transfer { verb: "GET", path: id, record: old.clone() }
+    }
+    let condition = "If-None-Match: *"
+    let last: u64 = 0
+    if old is .Some(record) {
+        condition = "If-Match: \"${record.version}\""
+        last = record.generation
+    }
+    let version = if step.op == "retire" { "-" } else { step.local.clone() }
+    let (entry, bytes) = sealed_record(keys, step.path, version, last, plain)?
+    if (try std.sys.Fs.write_atomic(file, bytes)).is_err() { fail SyncStop { state: "error", message: "Cannot write to the profile." } }
+    Transfer { verb: "PUT", path: id, upload: file.clone(), headers: [condition, "Hematite-Meta: ${entry.meta}", "Content-Type: application/octet-stream"], record: .Some(entry) }
+}

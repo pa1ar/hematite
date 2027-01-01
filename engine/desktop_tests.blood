@@ -1,0 +1,171 @@
+namespace hematite
+
+priv fn test_key(mut d: Shell, mut m: Model, code: u64, s: str, flags: u64 = 0) needs { Mac, std.sys.Fs, std.sys.Process } {
+    let ev = local_event(d.win, 10, 0.0, 0.0, code, s, flags)
+    handle_event(mut d, mut m, ev)
+    if d.render { draw(mut d, m) }
+}
+priv fn test_mouse(mut d: Shell, mut m: Model, k: u64, x: f64, y: f64) needs { Mac, std.sys.Fs, std.sys.Process } {
+    let ev = local_event(d.win, k, x, y)
+    handle_event(mut d, mut m, ev)
+    if d.render { draw(mut d, m) }
+}
+
+priv fn row_y(d: Shell, op: str, item: str) -> f64 needs { Mac } {
+    for k in 0..d.menuCount {
+        let c = d.controls[k]
+        if arg(c.args, 0) != op || arg(c.args, 1) != item { continue }
+        let y = d.geometry.height - 80.0
+        while y > 45.0 {
+            if msg(d.root, "hitTest:", 0, 0, 0, 0, 140.0, y) == d.buttons[k] { return y - 6.0 }
+            y -= 4.0
+        }
+    }
+    0.0
+}
+
+// A macOS session can be locked during CI. Check the actual selection style
+// on the text view even when AppKit draws the inactive system selection.
+priv fn check_theme(mut d: Shell, mut m: Model) needs { Mac, std.sys.Fs, std.sys.Process } {
+    let edit = d.sites[0].editor
+    let back = ns("NSBackgroundColor")
+    let ink = ns("NSColor")
+    let active = msg(edit, "selectedTextAttributes")
+    assert msg(msg(active, "objectForKey:", back), "isEqual:", hex("#dc1f3a")) != 0
+    assert msg(msg(active, "objectForKey:", ink), "isEqual:", hex("#ffffff")) != 0
+    let store = msg(edit, "textStorage")
+    for at in [units("# Alpha\n==[["), units("# Alpha\n==[[Beta]] and [")] {
+        let fill = msg(store, "attribute:atIndex:effectiveRange:", back, at, 0)
+        let text = msg(store, "attribute:atIndex:effectiveRange:", ink, at, 0)
+        assert msg(fill, "isEqual:", hex("#ff4258")) != 0
+        assert msg(text, "isEqual:", hex("#0a0a0a")) != 0
+        assert msg(store, "attribute:atIndex:effectiveRange:", ns("NSUnderline"), at, 0) != 0
+    }
+    test_key(mut d, mut m, 43, ",", 1048576)
+    assert d.pop.kind == "settings"
+    let frame = components(d.pop.card, "frame")
+    let count: u64 = 0
+    for i in d.menuCount..d.controls.len() {
+        if arg(d.controls[i].args, 0) != "theme" { continue }
+        let tile = components(d.buttons[i], "frame")
+        let x = frame[0] + tile[0] + tile[2] * 0.5
+        let y = frame[1] + tile[1] + tile[3] * 0.5
+        assert msg(d.root, "hitTest:", 0, 0, 0, 0, x, y) == d.buttons[i]
+        count += 1
+    }
+    assert count == theme_names().len()
+    test_key(mut d, mut m, 53, "")
+    assert live_cmd(mut d, mut m, ["theme", "paper"]).ok
+    draw(mut d, m)
+    let paper = msg(edit, "selectedTextAttributes")
+    assert msg(msg(paper, "objectForKey:", back), "isEqual:", msg(cls("NSColor"), "selectedTextBackgroundColor")) != 0
+    assert live_cmd(mut d, mut m, ["theme", "blood"]).ok
+    draw(mut d, m)
+    let restored = msg(edit, "selectedTextAttributes")
+    assert msg(msg(restored, "objectForKey:", back), "isEqual:", hex("#dc1f3a")) != 0
+}
+
+priv fn check_sidebar_graph(mut d: Shell, mut m: Model) needs { Mac, std.sys.Fs, std.sys.Process } {
+    // Navigator is now the first tab on the right. Drag the fifth tab
+    // into the first position on the left, leaving both editors open.
+    let top = d.geometry.height - 24.0
+    test_mouse(mut d, mut m, 1, d.geometry.end + 168.0, top)
+    assert d.drag == "tab" && d.dragItem == "local-graph"
+    test_mouse(mut d, mut m, 6, 66.0, top)
+    test_mouse(mut d, mut m, 2, 66.0, top)
+    assert m.space.leftTabs[0] == "local-graph" && m.space.leftTab == "local-graph"
+    assert !m.space.rightTabs.contains("local-graph")
+    assert live_cmd(mut d, mut m, ["focus", "right"]).ok
+    draw(mut d, m)
+    // The dot above Beta is its single backlink. Exercise the canvas
+    // hit area itself, then follow the opposite edge from Alpha.
+    let x = 48.0 + d.geometry.left * 0.5
+    let y = d.geometry.height - 151.0
+    for path in ["Journal/Alpha.md", "Beta.md"] {
+        test_mouse(mut d, mut m, 1, x, y)
+        assert d.drag == "note" && d.dragItem == path
+        test_mouse(mut d, mut m, 2, x, y)
+        assert m.space.active == "right" && m.space.right.target == path
+        assert m.space.right.mode == "reading" && m.space.left.target == "Beta.md"
+        assert d.sites[1].loaded == path && m.space.leftTab == "local-graph"
+    }
+    assert live_cmd(mut d, mut m, ["focus", "left"]).ok
+    draw(mut d, m)
+}
+
+test "AppKit shortcuts, text entry, tab drags, split resize and external save conflict" {
+    provide { std.sys.Host, Mac } {
+        let root = std.sys.Env.var_non_empty("HEMATITE_TEST") ?? return
+        assert root.starts_with("/tmp/hematite-") && !root.contains("..")
+        let dir = "$root/Profile"
+        let vault = "$root/Notes"
+        assert mkdirs(dir) && mkdirs(vault)
+        assert exclusive("$vault/Alpha.md", "# Alpha\n==[[Beta]] and [Lake](https://example.com)==\n")
+        assert exclusive("$vault/Beta.md", "# Beta\n")
+        assert mkdirs("$vault/Journal") && exclusive("$vault/Journal/Dawn.md", "Morning")
+        let m = Model { dir: dir.clone(), notes: [] }
+        assert bootstrap(mut m, vault).ok
+        let d = window()
+        d.focus = "pane"
+        draw(mut d, m)
+        set(d.win, "makeKeyAndOrderFront:", 0)
+        let _ = msg(d.win, "display")
+        check_theme(mut d, mut m)
+        let cmd: u64 = 1048576
+        test_key(mut d, mut m, 31, "o", cmd)
+        assert d.pop.kind == "quick"
+        test_key(mut d, mut m, 11, "b")
+        assert d.pop.query == "b" && arg(d.pop.choices[0], 1) == "Beta.md"
+        test_key(mut d, mut m, 36, "\r")
+        assert m.space.left.target == "Beta.md" && d.pop.kind.is_empty()
+        test_key(mut d, mut m, 0, "a")
+        assert read_file("$vault/Beta.md") == "a# Beta\n"
+        test_key(mut d, mut m, 6, "z", cmd)
+        assert read_file("$vault/Beta.md") == "# Beta\n"
+        test_key(mut d, mut m, 35, "p", cmd)
+        assert d.pop.kind == "palette"
+        test_key(mut d, mut m, 53, "")
+        assert d.pop.kind.is_empty()
+        let src = row_y(d, "open", "Alpha.md")
+        let folder = row_y(d, "folder", "Journal")
+        assert src > 0.0 && folder > 0.0
+        test_mouse(mut d, mut m, 1, 140.0, src)
+        assert d.drag == "note"
+        test_mouse(mut d, mut m, 6, 140.0, folder)
+        test_mouse(mut d, mut m, 2, 140.0, folder)
+        assert d.pop.kind == "form" && arg(d.pop.values, 1) == "Journal/Alpha.md"
+        test_key(mut d, mut m, 36, "\r")
+        assert arg(d.pop.args, 0) == "confirm" && read_file("$vault/Alpha.md").contains("[[Beta]]")
+        test_key(mut d, mut m, 36, "\r")
+        assert read_file("$vault/Journal/Alpha.md").contains("[[Beta]]")
+        let y = d.geometry.height - 24.0
+        test_mouse(mut d, mut m, 1, 107.0, y)
+        assert d.drag == "tab" && d.dragItem == "navigator"
+        let x = d.geometry.end + 30.0
+        test_mouse(mut d, mut m, 6, x, y)
+        test_mouse(mut d, mut m, 2, x, y)
+        assert m.space.rightTab == "navigator" && !m.space.leftTabs.contains("navigator")
+        test_key(mut d, mut m, 42, "\\", cmd)
+        assert m.space.split && m.space.right.mode == "reading"
+        let g = d.geometry
+        test_mouse(mut d, mut m, 1, g.middle, 315.0)
+        test_mouse(mut d, mut m, 2, g.start + (g.end - g.start) * 0.6, 315.0)
+        assert m.space.ratio == 60
+        check_sidebar_graph(mut d, mut m)
+        assert atomic("$vault/Beta.md", "External")
+        choose_range(d.sites[0].editor, 0, units(d.sites[0].body))
+        set(d.sites[0].editor, "insertText:", ns("New"))
+        assert !flush(mut m, mut d).ok && d.conflict == 1
+        assert read_file("$vault/Beta.md") == "External"
+        assert mkdirs("$dir/runtime")
+        let req = Request { session: d.token.clone(), token: "test", vault: "$root/Other", args: ["resolve", "reload"] }
+        assert atomic("$dir/runtime/request", std.json.encode(req))
+        receive(mut d, mut m)
+        assert d.conflict == 1 && read_file("$dir/runtime/reply").contains("different vault")
+        assert !live_cmd(mut d, mut m, ["select", "5", "0"]).ok
+        assert live_cmd(mut d, mut m, ["select", "0", "3"]).ok
+        assert recover(mut d, mut m, ["resolve", "copy", "Recovery.md"]).ok
+        assert read_file("$vault/Recovery.md").contains("New") && read_file("$vault/Beta.md") == "External"
+        let _ = msg(d.win, "close")
+    }
+}

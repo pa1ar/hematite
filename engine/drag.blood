@@ -1,0 +1,110 @@
+namespace hematite
+
+priv fn drag_edge(g: Geometry, x: f64) -> str {
+    if x < std.num.max(g.start, 80.0) { return "left" }
+    if x >= std.num.min(g.end, g.width - 45.0) { return "right" }
+    ""
+}
+priv fn pane_at(g: Geometry, x: f64) -> str {
+    if x < g.start || x >= g.end { return "" }
+    if x >= g.middle { "right" } else { "left" }
+}
+priv fn drag_index(g: Geometry, w: Workspace, which: str, x: f64) -> u64 {
+    let count = if which == "left" { w.leftTabs.len() } else { w.rightTabs.len() }
+    let width = if which == "left" { g.left } else { g.right }
+    let pad = if which == "left" { 48.0 } else { g.end + 1.0 }
+    let step = clamp((width - 48.0) / std.num.max(count.to_f64(), 1.0), 22.0, 36.0)
+    std.num.min(count, (std.num.max(0.0, x - pad - 5.0) / step).floor().to_u64())
+}
+priv fn drag_command(d: Shell, m: Model, x: f64, y: f64) -> Vec<str> needs { Mac } {
+    let g = d.geometry
+    let start = d.dragStart
+    let moved = std.f64.abs(x - start) + std.f64.abs(y - d.dragY) > 4.0
+    if !moved { return d.pending.clone() }
+    let edge = drag_edge(g, x)
+    if d.drag == "tab" && !edge.is_empty() {
+        let index = drag_index(g, m.space, edge, x)
+        return ["dock", "move", d.dragItem.clone(), edge, "$index"]
+    }
+    if d.drag == "divider" {
+        let value = clamp((x - g.start) * 100.0 / (g.end - g.start), 30.0, 70.0).round().to_u64()
+        return ["ratio", "$value"]
+    }
+    if d.drag == "left" || d.drag == "right" {
+        let w = if d.drag == "left" { m.prefs.leftWidth.to_f64() + x - start } else { m.prefs.rightWidth.to_f64() + start - x }
+        return ["set", "${d.drag}Width", "${clamp(w, 206.0, 390.0).round().to_u64()}"]
+    }
+    if d.drag == "note" {
+        if !edge.is_empty() {
+            let item = msg(d.root, "hitTest:", 0, 0, 0, 0, x, y)
+            for i in 0..d.menuCount {
+                if item == 0 || item != d.buttons[i] { continue }
+                let cmd = d.controls[i].args
+                let folder = arg(cmd, 1)
+                if arg(cmd, 0) == "folder" || (arg(cmd, 0) == "navigator" && !folder.is_empty() && folder != "pins" && !folder.starts_with("#")) {
+                    if parent(d.dragItem) == folder { return [] }
+                    return ["form", "move", d.dragItem.clone(), "$folder/${name(d.dragItem)}.md"]
+                }
+            }
+        }
+        let pane = pane_at(g, x)
+        if !pane.is_empty() {
+            if !m.space.split && x > g.end - (g.end - g.start) * 0.26 { return ["open", d.dragItem.clone(), "right"] }
+            return ["open", d.dragItem.clone(), pane]
+        }
+    }
+    []
+}
+priv fn start_drag(mut d: Shell, m: Model, x: f64, y: f64) -> bool needs { Mac } {
+    let g = d.geometry
+    if y <= g.bottom || y >= g.height { return false }
+    d.dragStart = x
+    d.dragY = y
+    d.pending.clear()
+    d.dragItem = ""
+    if g.left > 0.0 && std.f64.abs(x - g.start) < 4.0 { d.drag = "left"; return true }
+    if g.right > 0.0 && std.f64.abs(x - g.end) < 4.0 { d.drag = "right"; return true }
+    if m.space.split && std.f64.abs(x - g.middle) < 4.0 { d.drag = "divider"; return true }
+    let edge = drag_edge(g, x)
+    if edge.is_empty() { return false }
+    let hit = msg(d.root, "hitTest:", 0, 0, 0, 0, x, y)
+    if hit == 0 { return false }
+    for i in 0..d.menuCount {
+        let cmd = d.controls[i].args
+        if d.buttons[i] != hit { continue }
+        if arg(cmd, 0) == "dock" && arg(cmd, 1) == "show" && y > g.height - 48.0 {
+            d.drag = "tab"
+            d.dragItem = arg(cmd, 2)
+        } else if arg(cmd, 0) == "open" {
+            d.drag = "note"
+            d.dragItem = arg(cmd, 1)
+        } else { return false }
+        d.dragSide = edge
+        d.pending = cmd.clone()
+        return true
+    }
+    false
+}
+priv fn track_drag(mut d: Shell, m: Model, x: f64, y: f64) needs { Mac } {
+    let t = styled(m.prefs, m.css)
+    let g = d.geometry
+    remove(d.indicator)
+    d.indicator = 0
+    if d.drag == "tab" || d.drag == "note" {
+        let cmd = drag_command(d, m, x, y)
+        if cmd.is_empty() { return }
+        let text = if d.drag == "tab" { "Move ${tab_title(d.dragItem)} to ${arg(cmd, 3)}" } else if cmd[0] == "form" { "Move to ${parent(cmd[3])}" } else { "Open ${name(d.dragItem)} on the ${arg(cmd, 2)}" }
+        let v = rect(d.root, clamp(x + 10.0, 0.0, g.width - 215.0), clamp(y - 42.0, 0.0, g.height - 36.0), 212.0, 34.0, t.selected)
+        rounded(v, 7.0)
+        let _ = label(v, text, 11.0, 6.0, 190.0, 13.0, t.accent, true)
+        d.indicator = v
+    } else { d.indicator = rect(d.root, x - 1.0, g.bottom, 3.0, g.height - g.bottom, t.accent) }
+}
+priv fn end_drag(mut d: Shell, mut m: Model, x: f64, y: f64) needs { Mac, std.sys.Fs, std.sys.Process } {
+    remove(d.indicator)
+    d.indicator = 0
+    let a = drag_command(d, m, x, y)
+    d.drag = ""
+    d.pending.clear()
+    if !a.is_empty() { let _ = invoke(mut d, mut m, a) }
+}

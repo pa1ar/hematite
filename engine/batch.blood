@@ -1,0 +1,46 @@
+namespace hematite
+
+// The client lock spans the entire request. Each action commits on its own.
+// Returning the successful prefix makes it possible to resume after a fault.
+priv fn batch_steps(args: Vec<str>) -> Vec<Vec<str>> {
+    if args.len() != 2 { return [] }
+    let items = std.json.decode<Vec<Vec<str>>>(args[1]) ?? return []
+    if items.is_empty() || items.len() > 64 { return [] }
+    for i in 0..items.len() {
+        let a = items[i]
+        if a.is_empty() || a[0] == "batch" || (a[0] == "quit" && i + 1 < items.len()) { return [] }
+        for word in a { if word.contains("\0") { return [] } }
+    }
+    items
+}
+priv fn bad_batch() -> Reply {
+    no("Use batch --stdin with 1 to 64 arrays of strings. No nesting. Quit must be last.")
+}
+priv fn batch_reply(rows: Vec<str>, ok: bool) -> Reply {
+    let count = rows.len()
+    let message = if ok { "Ran $count commands" } else { "Stopped at step $count. Earlier changes were kept." }
+    Reply { ok, message, data: "[${std.text.join(rows, ",")}]" }
+}
+priv fn offline_batch(mut m: Model, args: Vec<str>) -> Reply needs { Mac, std.sys.Fs, std.sys.Process } {
+    let items = batch_steps(args)
+    if items.is_empty() { return bad_batch() }
+    let rows: Vec<str> = []
+    for a in items {
+        let r = run(mut m, a)
+        rows.push(result(r))
+        if !r.ok { return batch_reply(rows, false) }
+    }
+    batch_reply(rows, true)
+}
+priv fn window_size(mut d: Shell, a: Vec<str>) -> Reply needs { Mac } {
+    if a.len() != 1 {
+        let w = std.num.parse_u64(arg(a, 1)) ?? 0
+        let h = std.num.parse_u64(arg(a, 2)) ?? 0
+        if a.len() != 3 || !in_range(w, 980, 8192) || !in_range(h, 620, 8192) { return no("Use window width height, at least 980 by 620 and at most 8192 points.") }
+        real(d.win, "setContentSize:", w.to_f64(), h.to_f64())
+        d.render = true
+    }
+    let dims = components(d.root, "bounds")
+    if dims.len() < 4 { return no("Window unavailable.") }
+    yes("Window content in points", "{\"width\":${dims[2]},\"height\":${dims[3]}}")
+}

@@ -1,0 +1,303 @@
+namespace hematite
+
+priv fn draw_settings(mut d: Shell, m: Model, t: Theme, w: f64, h: f64) needs { Mac } {
+    let v = d.pop.card
+    let s = m.prefs
+    let _ = label(v, "Theme", 23.0, h - 81.0, 100.0, 14.0, t.ink, true)
+    let options = theme_names()
+    let gap = 8.0
+    let width = ((w - 44.0 + gap) / options.len().to_f64()).floor() - gap
+    for i in 0..options.len() {
+        let th = options[i]
+        let x = 22.0 + i.to_f64() * (width + gap)
+        let paint = base_theme(Settings { theme: th.clone() })
+        let hot = s.theme == th
+        let cell = rect(v, x, h - 167.0, width, 76.0, if hot { t.accent } else { t.rule })
+        rounded(cell, 8.0)
+        let paper = rect(cell, 2.0, 2.0, width - 4.0, 72.0, paint.paper)
+        rounded(paper, 6.0)
+        let _ = rect(paper, 0.0, 0.0, 22.0, 72.0, paint.side)
+        let _ = rect(paper, 30.0, 53.0, 30.0, 4.0, paint.accent)
+        let _ = rect(paper, 30.0, 42.0, width - 46.0, 2.0, paint.muted)
+        if hot {
+            let tick = view(paper, "NSImageView", 3.0, 47.0, 16.0, 16.0)
+            set(tick, "setImage:", msg(cls("NSImage"), "imageWithSystemSymbolName:accessibilityDescription:", ns("checkmark"), 0))
+            set(tick, "setContentTintColor:", hex(paint.accent))
+        }
+        let title = "${std.text.upper(th[0..1].clone())}${th[1..th.len()]}"
+        let _ = label(paper, title, 28.0, 8.0, width - 36.0, 13.0, paint.ink, true)
+        let _ = hit(mut d, v, x, h - 167.0, width, 76.0, title, ["theme", th.clone()])
+    }
+    let y = h - 217.0
+    let _ = label(v, "Open notes in", 23.0, y + 3.0, 181.0, 14.0, t.ink)
+    for i in 0..3 {
+        let mode = arg(["source", "live", "reading"], i)
+        let _ = action(mut d, v, t, 213.0 + i.to_f64() * 115.0, y, 108.0, arg(["Source", "Live preview", "Reading"], i), ["set", "defaultMode", mode.clone()], mode == s.defaultMode)
+    }
+    for i in 0..4 {
+        let key = arg(["fontSize", "lineSpacing", "leftWidth", "rightWidth"], i)
+        let title = arg(["Text size", "Line spacing", "Left sidebar", "Right sidebar"], i)
+        let values = [s.fontSize, s.lineSpacing, s.leftWidth, s.rightWidth]
+        let val = values[i]
+        let step: u64 = if i < 2 { 1 } else { 10 }
+        let lo: u64 = if i > 1 { 206 } else if i == 0 { 12 } else { 0 }
+        let hi: u64 = if i > 1 { 390 } else if i == 0 { 32 } else { 16 }
+        y -= 42.0
+        let _ = rect(v, 23.0, y + 35.0, w - 46.0, 1.0, t.rule)
+        let _ = label(v, title, 23.0, y + 3.0, 200.0, 14.0, t.ink)
+        if val > lo { let _ = icon(mut d, v, t, w - 141.0, y, "minus", "Decrease $title", ["set", key.clone(), "${std.num.max(lo, val - step)}"]) }
+        let number = label(v, "$val", w - 104.0, y + 3.0, 44.0, 14.0, t.ink, true)
+        set(number, "setAlignment:", 1)
+        if val < hi { let _ = icon(mut d, v, t, w - 51.0, y, "plus", "Increase $title", ["set", key.clone(), "${std.num.min(hi, val + step)}"]) }
+    }
+    y -= 42.0
+    let _ = label(v, "Daily note folder", 23.0, y + 3.0, 181.0, 14.0, t.ink)
+    let _ = action(mut d, v, t, 214.0, y, 330.0, if s.dailyFolder.is_empty() { "Vault root" } else { s.dailyFolder.clone() }, ["form", "set", "dailyFolder", s.dailyFolder.clone()], true)
+    y -= 42.0
+    let _ = label(v, "Status bar", 23.0, y + 3.0, 181.0, 14.0, t.ink)
+    let _ = action(mut d, v, t, w - 117.0, y, 90.0, if s.showStatus { "Visible" } else { "Hidden" }, ["set", "showStatus", "${!s.showStatus}"], s.showStatus)
+    let _ = action(mut d, v, t, 16.0, 19.0, 106.0, "Edit live CSS", ["panel", "css"], true)
+    let path = label(v, "${m.dir}/settings.json", 138.0, 21.0, w - 158.0, 11.0, t.muted)
+    set(path, "setLineBreakMode:", 3)
+}
+
+priv fn draw_text(mut d: Shell, t: Theme, w: f64, h: f64) needs { Mac } {
+    let edit = one(d.pop.kind, "css base-source")
+    let help = if d.pop.kind == "base-source" { "Apply validates the YAML and saves the file. Esc cancels." } else if edit { "Preview changes here. Apply saves theme.css. Esc discards the preview." } else { "Select and copy any part of the output." }
+    let _ = label(d.pop.card, help, 23.0, h - 77.0, w - 46.0, 13.0, t.muted)
+    let bg = rect(d.pop.card, 22.0, 65.0, w - 44.0, h - 156.0, t.side)
+    rounded(bg, 7.0)
+    let box = scroll(bg, 8.0, 9.0, w - 60.0, h - 174.0)
+    let e = editor(box, w - 60.0, h - 174.0)
+    d.pop.input = e
+    set(e, "setFont:", font(13.0, false, "Menlo"))
+    set(e, "setTextColor:", hex(t.ink))
+    style_selection(e, t)
+    set(e, "setString:", ns(d.pop.text))
+    set(e, "setEditable:", if edit { 1 } else { 0 })
+    set(e, "setAccessibilityLabel:", ns(d.pop.title))
+    let _ = action(mut d, d.pop.card, t, w - 112.0, 19.0, 90.0, if edit { "Apply" } else { "Close" }, if edit { ["submit"] } else { ["dismiss"] }, true)
+    if !edit && d.pop.args.len() == 2 {
+        let _ = action(mut d, d.pop.card, t, 16.0, 19.0, 190.0, "Restore this version…", ["form", "git restore", arg(d.pop.args, 0), arg(d.pop.args, 1)])
+    }
+    if edit { let _ = action(mut d, d.pop.card, t, w - 192.0, 19.0, 77.0, "Cancel", ["dismiss"]) }
+    set(d.win, "makeFirstResponder:", e)
+    let n = units(d.pop.text)
+    let at = if d.pop.cursor == std.u64.MAX { 0 } else { std.num.min(d.pop.cursor, n) }
+    choose_range(e, at, std.num.min(d.pop.length, n - at))
+}
+priv fn popup_draw(mut d: Shell, m: Model, t: Theme) needs { Mac } {
+    let kind = d.pop.kind
+    let g = d.geometry
+    let panel = searchable(kind)
+    let text = one(kind, "css base-source result")
+    let w: f64 = if text { 704.0 } else { 576.0 }
+    let h: f64 = if panel { 522.0 } else if kind == "settings" { 542.0 } else if text { std.num.min(590.0, g.height - 70.0) } else { 164.0 + 79.0 * d.pop.hints.len().to_f64() }
+    let x = ((g.width - w) * 0.5).floor()
+    let y = ((g.height - h) * 0.62).floor()
+    remove(d.pop.box)
+    let shade = view(d.root, "NSView", 0.0, 0.0, g.width, g.height)
+    bg(shade, msg(cls("NSColor"), "colorWithWhite:alpha:", 0, 0, 0, 0, 0.0, if kind == "css" { 0.12 } else { 0.42 }))
+    d.pop.box = shade
+    d.pop.input = 0
+    d.pop.fields.clear()
+    d.pop.list = 0
+    let rim = rect(shade, x - 1.0, y - 1.0, w + 2.0, h + 2.0, t.rule)
+    rounded(rim, 15.0)
+    let card = rect(shade, x, y, w, h, t.paper)
+    rounded(card, 14.0)
+    d.pop.card = card
+    let _ = label(card, d.pop.title, 22.0, h - 43.0, w - 80.0, 19.0, t.heading, true)
+    let _ = icon(mut d, card, t, w - 48.0, h - 45.0, "xmark", "Dismiss", ["dismiss"])
+    d.pop.notice = label(card, d.pop.error, 21.0, 19.0, if panel { w - 42.0 } else { w - 228.0 }, 12.0, if d.pop.error.is_empty() { t.muted } else { t.accent })
+    if panel { draw_palette(mut d, m, t, w, h) }
+    else if kind == "form" { draw_form(mut d, m, t, w, h) }
+    else if kind == "settings" { draw_settings(mut d, m, t, w, h) }
+    else { draw_text(mut d, t, w, h) }
+}
+priv fn dismiss(mut d: Shell) needs { Mac } {
+    remove(d.pop.box)
+    d.pop = empty_popup()
+    d.render = true
+    d.focus = "pane"
+}
+priv fn notify_panel(mut d: Shell, message: str) needs { Mac } {
+    d.pop.error = message.clone()
+    set(d.pop.notice, "setStringValue:", ns(message))
+    set(d.pop.notice, "setToolTip:", ns(message))
+    info(mut d, message)
+}
+priv fn panel_result(mut d: Shell, title: str, text: str) needs { Mac } {
+    dismiss(mut d)
+    d.pop.kind = "result"
+    d.pop.title = title.clone()
+    d.pop.text = text.clone()
+}
+priv fn open_panel(mut d: Shell, m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs } {
+    let kind = arg(a, 1, "palette")
+    let q = arg(a, 2)
+    if a[0] == "form" {
+        let p = setup_form(m, kind, rest(a, 2))
+        if p.title.is_empty() { return no("Unknown form. Use the command ID as one argument.") }
+        dismiss(mut d)
+        d.pop = p
+        return yes(d.pop.title, std.json.encode(d.pop.hints))
+    }
+    if !one(kind, "quick palette settings css bases views context base-source dock order scopes templates") { return no("Unknown panel.") }
+    let dest = if kind == "dock" { arg(a, 2, "left") } else { arg(a, 3, m.space.active) }
+    if !side(dest) { return no("Choose left or right.") }
+    let pane = get_pane(m.space, dest)
+    if one(kind, "views context base-source") && pane.kind != "base" { return no("Choose a table first.") }
+    let yaml = ""
+    if kind == "base-source" {
+        if pane.target.is_empty() || !safe_file(m.space.vault, pane.target) { return no("Open a saved Base to edit its YAML.") }
+        yaml = std.sys.Fs.read_text("${m.space.vault}/${pane.target}") ?? return no("Cannot read Base.")
+    }
+    dismiss(mut d)
+    d.pop.kind = kind.clone()
+    d.pop.query = if kind == "dock" { "" } else { q.clone() }
+    d.pop.pane = dest.clone()
+    d.pop.title = match kind {
+        "templates" => "Insert template"
+        "quick" => "Quick switcher"
+        "palette" => "Command palette"
+        "scopes" => "Notebook Navigator"
+        "settings" => "Settings"
+        "css" => "Live CSS"
+        "bases" => "Open Base"
+        "views" => "Table views"
+        "context" => "Use this note as context"
+        "base-source" => pane.target.clone()
+        "dock" => if dest == "left" { "Left sidebar" } else { "Right sidebar" }
+        _ => "Sort notes"
+    }
+    if kind == "css" { d.pop.text = m.css.clone(); d.pop.args = [m.css.clone()] }
+    if kind == "bases" { d.pop.files = base_paths(m.space.vault) }
+    if kind == "views" { d.pop.files = table_for(m, pane).views.clone() }
+    if kind == "base-source" { d.pop.text = yaml.clone(); d.pop.args = [yaml, pane.target.clone()] }
+    yes(d.pop.title)
+}
+priv fn watch_panel(mut d: Shell, m: Model) needs { Mac } {
+    let p = d.pop.kind
+    if searchable(p) {
+        let q = string(msg(d.pop.input, "stringValue"))
+        if q != d.pop.query {
+            d.pop.query = q
+            d.pop.selected = 0
+            refresh_choices(mut d, m, styled(m.prefs, m.css))
+        }
+        let edit = msg(d.pop.input, "currentEditor")
+        if edit != 0 { let (at, _) = selection(edit); d.pop.cursor = at }
+    } else if p == "form" {
+        for i in 0..d.pop.fields.len() {
+            let v = d.pop.fields[i]
+            d.pop.values[i] = string(msg(v, "stringValue"))
+            if msg(v, "currentEditor") != 0 { d.pop.fieldIndex = i }
+        }
+    } else if one(p, "css base-source") {
+        let text = string(msg(d.pop.input, "string"))
+        let (at, length) = selection(d.pop.input)
+        d.pop.cursor = at
+        d.pop.length = length
+        if d.pop.text != text {
+            d.pop.text = text
+            if p == "css" { d.pop.error = styled(m.prefs, d.pop.text).error; d.render = true }
+        }
+    }
+}
+priv fn popup_command(mut d: Shell, mut m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs, std.sys.Process } {
+    let op = a[0]
+    if op == "dismiss" { dismiss(mut d); return yes("Dismissed") }
+    if op == "panel" && arg(a, 1) == "history" {
+        let p = active(m.space)
+        if p.kind != "note" || p.target.is_empty() { return no("Open a note first.") }
+        let r = run(mut m, ["git", "log", p.target.clone()])
+        if !r.ok { panel_result(mut d, "Note history", r.message); return r }
+        if !r.message.contains("  ") { panel_result(mut d, "Note history", "No revisions for this note yet."); return yes("No revisions") }
+        dismiss(mut d)
+        d.pop.kind = "history"
+        d.pop.title = "History of ${name(p.target)}"
+        d.pop.files = r.message.split("\n")
+        d.pop.query = arg(a, 2)
+        d.pop.args = [p.target.clone()]
+        return yes(d.pop.title)
+    }
+    if op == "panel" && arg(a, 1) == "git" { return live_cmd(mut d, mut m, ["dock", "show", "git"]) }
+    if op == "form" || op == "panel" { return open_panel(mut d, m, a) }
+    let kind = d.pop.kind.clone()
+    if kind.is_empty() { return no("No panel is open.") }
+    if op == "input" {
+        let i = std.num.parse_u64(arg(a, 1)) ?? return no("Specify a zero-based field index.")
+        if a.len() < 3 { return no("Supply a value.") }
+        let text = ns(tail(a, 2))
+        if kind == "form" && i < d.pop.fields.len() { set(d.pop.fields[i], "setStringValue:", text) }
+        else if searchable(kind) && i == 0 { set(d.pop.input, "setStringValue:", text) }
+        else if one(kind, "css base-source") && i == 0 { set(d.pop.input, "setString:", text) }
+        else { return no("No such field.") }
+        watch_panel(mut d, m)
+        return yes("Edited")
+    }
+    if searchable(kind) {
+        let i = d.pop.selected
+        if op == "pick" { i = std.num.parse_u64(arg(a, 1)) ?? return no("Specify a result index.") }
+        else if a.len() > 1 {
+            set(d.pop.input, "setStringValue:", ns(tail(a, 1)))
+            watch_panel(mut d, m)
+            i = 0
+        }
+        if i >= d.pop.choices.len() { return no("No matching result.") }
+        let cmd = d.pop.choices[i].clone()
+        let dest = d.pop.pane.clone()
+        dismiss(mut d)
+        let r = invoke(mut d, mut m, cmd)
+        if d.pop.kind == "form" && side(dest) { d.pop.pane = dest.clone() }
+        return r
+    }
+    if op == "pick" { return no("No results to select.") }
+    if kind == "settings" || kind == "result" { dismiss(mut d); return yes("Closed") }
+    if kind == "css" && m.css != arg(d.pop.args, 0) { return no("The stylesheet changed on disk. Reopen it before applying this preview.") }
+    if kind == "base-source" && get_pane(m.space, d.pop.pane).target != arg(d.pop.args, 1) { return no("The Base is no longer open.") }
+    let args: Vec<str> = if kind == "base-source" { ["in", d.pop.pane.clone(), "base", "source", arg(a, 1, d.pop.text), arg(d.pop.args, 0)] }
+        else if kind == "css" { ["css", arg(a, 1, d.pop.text)] } else { form_args(d.pop, m, rest(a, 1)) }
+    if arg(args, 0) == "move" {
+        let r = run(mut m, ["move", arg(args, 1), arg(args, 2), "--preview"])
+        if !r.ok { notify_panel(mut d, r.message); return r }
+        dismiss(mut d)
+        d.pop.kind = "form"
+        d.pop.title = "Move ${name(args[1])}?"
+        d.pop.args = ["confirm", "move"]
+        d.pop.text = r.data.clone()
+        d.pop.files = [args[1].clone(), args[2].clone(), r.message.clone()]
+        return r
+    }
+    if arg(args, 0) == "confirm" {
+        let src = arg(d.pop.files, 0)
+        let dest = arg(d.pop.files, 1)
+        let r = run(mut m, ["move", src.clone(), dest.clone(), "--preview"])
+        if !r.ok || r.data != d.pop.text { notify_panel(mut d, "The preview changed. Reopen Move."); return no(d.pop.error) }
+        args = ["move", src, dest]
+    }
+    if arg(args, 0) == "commit" { return no("Choose a note path to commit.") }
+    let r = live_cmd(mut d, mut m, args)
+    if r.ok {
+        let title = d.pop.title.clone()
+        dismiss(mut d)
+        if args[0] == "git" { panel_result(mut d, title, r.message) }
+    } else { notify_panel(mut d, r.message) }
+    r
+}
+priv fn invoke(mut d: Shell, mut m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs, std.sys.Process } {
+    let r = live_cmd(mut d, mut m, a)
+    let op = arg(a, 0)
+    if op == "git" {
+        let show = arg(a, 1) == "show" && a.len() == 4 && r.ok
+        let title = if show { "${name(a[3])} at ${a[2]}" } else { form_title(std.text.join(a, " ")) }
+        panel_result(mut d, title, r.message)
+        if show { d.pop.args = rest(a, 2) }
+    }
+    else if r.ok && (one(op, "status read links outline list scopes custom draft") || (op == "web" && one(arg(a, 1), "links read status")) || (one(op, "graph dock") && arg(a, 1) == "data") || (op == "base" && one(arg(a, 1), "list rows views")) || (one(op, "plugin property template") && arg(a, 1) == "list")) {
+        let text = std.json.decode<str>(r.data) ?? r.data.clone()
+        panel_result(mut d, r.message, text)
+    } else if !r.ok { info(mut d, r.message) }
+    r
+}

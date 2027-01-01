@@ -1,0 +1,509 @@
+namespace hematite
+
+// Two-way Markdown sync for one folder. It runs in the command-line process,
+// never in the window, and changes ordinary files. The desktop treats them
+// like edits from any other program. See docs/sync.md.
+@derive(std.Json)
+pub struct SyncConfig {
+    pub endpoint: str
+    pub vault: str
+    pub folder: str
+    pub device: str = "Mac"
+    // The derived public namespace. An empty value is a legacy v1 profile.
+    pub encryption: str = ""
+}
+// Both lists belong to one server, vault and folder. Another pairing starts over.
+@derive(std.Json)
+pub struct SyncMemory {
+    pub pairing: str = ""
+    pub base: Vec<NoteVersion> = []
+    pub etag: str = ""
+    pub remote: Vec<NoteVersion> = []
+    pub sealed: Vec<SealedEntry> = []
+    // Versions being written here. After a crash, a note that holds one counts as agreed.
+    pub arriving: Vec<NoteVersion> = []
+}
+@derive(std.Json)
+pub struct SyncIssue {
+    pub path: str
+    pub message: str
+}
+@derive(std.Json)
+pub struct SyncReport {
+    pub state: str = "never"
+    pub message: str = "No sync has run yet."
+    pub at: str = ""
+    pub pulled: Vec<str> = []
+    pub pushed: Vec<str> = []
+    pub erased: Vec<str> = []
+    pub retired: Vec<str> = []
+    pub conflicts: Vec<str> = []
+    pub issues: Vec<SyncIssue> = []
+    pub milliseconds: u64 = 0
+}
+@derive(std.Json)
+pub struct SyncPending {
+    pub path: str
+    pub change: str
+}
+@derive(std.Json)
+pub struct SyncStatus {
+    pub configured: bool
+    pub token: bool
+    pub encrypted: bool = false
+    pub config: SyncConfig
+    pub notes: u64
+    pub pending: Vec<SyncPending>
+    pub last: SyncReport
+}
+@derive(std.Json)
+pub struct SyncPairing {
+    pub endpoint: str
+    pub vault: str
+    pub token: str = ""
+    // v2 deliberately leaves token empty so older clients fail closed.
+    pub encryption: str = ""
+    pub key: str = ""
+    pub authorization: str = ""
+}
+@derive(std.Json)
+pub struct SyncListing { pub files: Vec<NoteVersion> }
+
+priv struct SyncStop { state: str, message: str }
+priv struct Transfer {
+    verb: str
+    path: str
+    upload: str = ""
+    headers: Vec<str> = []
+    record: Option<SealedEntry> = .None
+}
+priv struct Arrival { status: u64, file: str, etag: str = "" }
+
+priv fn sync_config(dir: str) -> SyncConfig needs { std.sys.Fs } fails { SyncStop } {
+    let file = "$dir/sync.json"
+    if !(std.sys.Fs.exists(file) ?? false) { fail SyncStop { state: "off", message: "Sync is not set up. Run hematite sync setup ENDPOINT VAULT --stdin with the token." } }
+    let c = std.json.decode<SyncConfig>(read_file(file)) ?? fail SyncStop { state: "setup", message: "Invalid sync.json. Fix the file to continue." }
+    c.endpoint = c.endpoint.trim()
+    while c.endpoint.ends_with("/") { c.endpoint = c.endpoint[0..c.endpoint.len() - 1].clone() }
+    let problem = sync_problem(c)
+    if !problem.is_empty() { fail SyncStop { state: "setup", message: problem } }
+    c
+}
+priv fn loopback(endpoint: str) -> bool {
+    for host in ["http://127.0.0.1", "http://localhost"] {
+        if endpoint == host || endpoint.starts_with("$host:") { return !endpoint.contains("@") }
+    }
+    false
+}
+priv fn sync_problem(c: SyncConfig) -> str {
+    for bad in ["@", "?", "#", "\"", "\\", " ", "\n", "\r", "\t", "\0"] { if c.endpoint.contains(bad) { return "Use a plain server address in sync.json, without sign-in details or a query." } }
+    if !(c.endpoint.starts_with("https://") && c.endpoint.len() > 8) && !loopback(c.endpoint) { return "Use an https:// server. Plain http:// only works on this Mac." }
+    if !c.encryption.is_empty() && !hex_string(c.encryption, 64) { return "Invalid encrypted namespace. Re-import the original pairing." }
+    if c.vault.len() > 63 || !command_id(c.vault) || c.vault.contains("_") { return "Name the remote vault with lowercase letters, digits and dashes." }
+    if !c.folder.starts_with("/") || c.folder == "/" || c.folder.contains("\0") { return "Set folder in sync.json to the absolute path of one vault." }
+    if c.device.trim().is_empty() || c.device.len() > 40 { return "Name this device in sync.json with 1 to 40 characters." }
+    ""
+}
+priv fn valid_token(t: str) -> bool {
+    if t.len() < 32 || t.len() > 512 { return false }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < 33 || c > 126 || c == 34 || c == 92 { return false }
+    }
+    true
+}
+priv fn sync_token(dir: str) -> str needs { std.sys.Fs } fails { SyncStop } {
+    let t = read_file("$dir/sync-token").trim()
+    if !valid_token(t) { fail SyncStop { state: "setup", message: "Put the server token in sync-token, at least 32 characters. Run hematite sync setup again." } }
+    t
+}
+priv fn digest(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.crypto.md5(bytes) { out.push_hex(b.to_u64(), 2, std.enc.Case.Lower) }
+    out.to_str() ?? ""
+}
+priv fn version_at(full: str) -> str needs { std.sys.Fs } {
+    digest(std.sys.Fs.read(full) ?? return "")
+}
+// An unreadable file stops the run. Skipping it would look like a deletion.
+priv fn sync_scan(root: str, prefix: str, mut out: Vec<NoteVersion>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list("$root/$prefix")? {
+        if entry.name.starts_with(".") { continue }
+        let path = "$prefix${entry.name}"
+        let stat = std.sys.Fs.lstat("$root/$path")?
+        if stat.kind is .Dir { sync_scan(root, "$path/", mut out)? }
+        else if stat.kind is .File && path.ends_with(".md") {
+            let bytes = std.sys.Fs.read("$root/$path")?
+            out.push(NoteVersion { path, version: digest(bytes) })
+        }
+    }
+}
+priv fn local_versions(c: SyncConfig) -> Vec<NoteVersion> needs { std.sys.Fs } fails { SyncStop } {
+    let out: Vec<NoteVersion> = []
+    try { sync_scan(c.folder, "", mut out)? } catch { std.sys.IoError { path, .. } => fail SyncStop { state: "error", message: "Cannot read $path. Nothing was synced." } }
+    out
+}
+priv fn sync_memory(dir: str, c: SyncConfig) -> SyncMemory needs { std.sys.Fs } {
+    let pairing = "${c.endpoint}|${c.vault}|${c.folder}"
+    if !c.encryption.is_empty() { pairing.push("|${c.encryption}") }
+    let m = std.json.decode<SyncMemory>(read_file("$dir/sync-state.json")) ?? SyncMemory {}
+    if m.pairing == pairing { m } else { SyncMemory { pairing } }
+}
+priv fn cleared(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.remove_tree(path)).ok() is .Some(_) }
+priv fn curl_text(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+priv fn note_url(path: str) -> str {
+    let out = ""
+    for part in path.split("/") { out.push("/"); std.enc.push_percent(mut out, part, std.enc.PercentSet.Component) }
+    out
+}
+// The system curl provides TLS, proxies and reused parallel connections. The
+// token travels in a private file, never in the argument list.
+priv fn transfer(c: SyncConfig, token: str, stage: str, jobs: Vec<Transfer>) -> Vec<Arrival> needs { std.sys.Fs, std.sys.Process } fails { SyncStop } {
+    let out: Vec<Arrival> = []
+    let text = "silent\nparallel\nparallel-max = 16\n"
+    let prefix = if c.encryption.is_empty() { "v1/${c.vault}" } else { "v2/${c.encryption}" }
+    for i in 0..jobs.len() {
+        let j = jobs[i]
+        let file = "$stage/reply-$i"
+        out.push(Arrival { status: 0, file: file.clone() })
+        if i > 0 { text.push("next\n") }
+        text.push("url = ${curl_text("${c.endpoint}/$prefix${if j.path.is_empty() { "" } else { note_url(j.path) }}")}\n")
+        text.push("request = ${j.verb}\nproto = \"=http,https\"\nconnect-timeout = 8\nmax-time = 120\n")
+        text.push("header = ${curl_text("Authorization: Bearer $token")}\nheader = \"Expect:\"\n")
+        for h in j.headers { text.push("header = ${curl_text(h)}\n") }
+        if !j.upload.is_empty() { text.push("upload-file = ${curl_text(j.upload)}\n") }
+        text.push("output = ${curl_text(file)}\nwrite-out = \"$i %{http_code} %header{etag}\\n\"\n")
+    }
+    let list = "$stage/curl"
+    let broken = SyncStop { state: "error", message: "Cannot write to the profile." }
+    if (try std.sys.Fs.write(list, std.bytes.of_str(text))).ok() is .None { fail broken }
+    let cmd = std.sys.command("/usr/bin/curl")
+    for a in ["-q", "-K", list.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 600_000_000_000)
+    let run = try { std.sys.run_bytes(cmd, 0)? } catch { std.sys.IoError { .. } => fail SyncStop { state: "error", message: "curl could not run." } }
+    if !cleared(list) { fail broken }
+    for line in std.text.from_utf8_lossy(run.stdout).lines() {
+        let part = line.split(" ")
+        let i = std.num.parse_u64(arg(part, 0)) ?? continue
+        if i >= out.len() { continue }
+        out[i].status = std.num.parse_u64(arg(part, 1)) ?? 0
+        out[i].etag = arg(part, 2).replace("W/", "").replace("\"", "")
+    }
+    out
+}
+priv fn refusal(status: u64) -> str {
+    match status {
+        0 => "The connection dropped. The next sync repeats this note."
+        400 => "The server refused this name or text."
+        413 => "Notes stop at 8 MiB."
+        415 => "The note is not UTF-8 text."
+        _ => "The server answered $status. The next sync repeats this note."
+    }
+}
+priv fn fetch_listing(c: SyncConfig, token: str, keys: VaultKeys, stage: str, mut memory: SyncMemory) needs { Mac, std.sys.Fs, std.sys.Process } fails { SyncStop } {
+    let headers: Vec<str> = []
+    if !memory.etag.is_empty() { headers.push("If-None-Match: \"${memory.etag}\"") }
+    let got = transfer(c, token, stage, [Transfer { verb: "GET", path: "", headers }])?
+    let status = got[0].status
+    if status == 304 && !memory.etag.is_empty() { return }
+    if status == 0 { fail SyncStop { state: "offline", message: "Cannot reach the server. Changes stay here until the next sync." } }
+    if status == 401 { fail SyncStop { state: "setup", message: "The server rejected the token." } }
+    if status != 200 { fail SyncStop { state: "error", message: "The server answered $status. Nothing was synced." } }
+    let text = read_file(got[0].file)
+    if !c.encryption.is_empty() {
+        accept_listing(keys, text, mut memory)?
+    } else {
+        let listing = std.json.decode<SyncListing>(text) ?? fail SyncStop { state: "error", message: "This address is not a Hematite sync server." }
+        memory.remote = listing.files.clone()
+    }
+    memory.etag = if hex_string(got[0].etag, 32) { got[0].etag.clone() } else { "" }
+}
+
+// Replaces a note only while it still holds the version the plan was made for.
+priv fn settle(dir: str, root: str, s: SyncStep, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    if !safe_file(root, s.path) { return false }
+    let full = "$root/${s.path}"
+    let lock = notes_lock(dir) ?? return false
+    let done = version_at(full) == s.local && mkdirs(parent(full)) && (try std.sys.Fs.write_atomic(full, bytes)).ok() is .Some(_)
+    std.sys.Fs.Lock.release(move lock)
+    done
+}
+// Deletions that arrive from another device stay recoverable here.
+priv fn set_aside(dir: str, root: str, s: SyncStep) -> bool needs { std.sys.Fs } {
+    let lock = notes_lock(dir) ?? return false
+    let done = retire_file(dir, root, s)
+    std.sys.Fs.Lock.release(move lock)
+    done
+}
+priv fn retire_file(dir: str, root: str, s: SyncStep) -> bool needs { std.sys.Fs } {
+    if !safe_file(root, s.path) { return false }
+    let full = "$root/${s.path}"
+    let bytes = std.sys.Fs.read(full) ?? return false
+    if digest(bytes) != s.local { return false }
+    let keep = "$dir/removed/${s.path[0..s.path.len() - 3].clone()} ${s.local[0..8].clone()}.md"
+    if !mkdirs(parent(keep)) || (try std.sys.Fs.write_atomic(keep, bytes)).ok() is .None { return false }
+    (try std.sys.Fs.remove(full)).ok() is .Some(_)
+}
+priv fn agree(mut base: Vec<NoteVersion>, path: str, version: str) {
+    let next: Vec<NoteVersion> = []
+    for n in base { if n.path != path { next.push(n.clone()) } }
+    if !version.is_empty() { next.push(NoteVersion { path: path.clone(), version: version.clone() }) }
+    base = next
+}
+// One pass. Returns true when something changed underneath and is worth another.
+priv fn sync_round(dir: str, c: SyncConfig, token: str, keys: VaultKeys, stage: str, deletes: bool, mut memory: SyncMemory, mut report: SyncReport) -> bool needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Random } fails { SyncStop } {
+    fetch_listing(c, token, keys, stage, mut memory)?
+    let records = sealed_table(memory.sealed)
+    let here = local_versions(c)?
+    if !memory.arriving.is_empty() {
+        let landed = versions(here)
+        for n in memory.arriving { if landed.get_cloned(n.path) == .Some(n.version.clone()) { agree(mut memory.base, n.path, n.version) } }
+        memory.arriving.clear()
+    }
+    let plan = sync_plan(SyncInput { base: memory.base.clone(), local: here, remote: memory.remote.clone(), device: c.device.clone() })
+    if plan.risky && !deletes {
+        fail SyncStop { state: "held", message: "This would delete most of the vault. Check the folder, then run hematite sync now --allow-deletes." }
+    }
+    memory.base = plan.base.clone()
+    report.issues.clear()
+    let again = false
+    let at: u64 = 0
+    while at < plan.steps.len() {
+        // Small groups save progress, so an interrupted first sync resumes.
+        let group = plan.steps.slice(at, std.num.min(at + 200, plan.steps.len()))
+        at += 200
+        let jobs: Vec<Transfer> = []
+        let work: Vec<SyncStep> = []
+        for s in group {
+            if !keys.scope.is_empty() && s.op != "blocked" && s.op != "erase" {
+                let plain: Vec<u8> = []
+                if s.op == "push" {
+                    plain = std.sys.Fs.read("${c.folder}/${s.path}") ?? { again = true; continue }
+                    if digest(plain) != s.local { again = true; continue }
+                    if plain.len() > 8388608 || !encrypted_path(s.path) || !composed_path(s.path) || (try std.text.from_utf8_slice(plain)).is_err() {
+                        report.issues.push(SyncIssue { path: s.path.clone(), message: "Use a valid Markdown path and a UTF-8 note up to 8 MiB." })
+                        continue
+                    }
+                }
+                jobs.push(sealed_transfer(keys, records, s, plain, "$stage/send-${jobs.len()}")?)
+                work.push(s.clone())
+                continue
+            }
+            let over = if s.expect.is_empty() { "If-None-Match: *" } else { "If-Match: \"${s.expect}\"" }
+            match s.op {
+                "blocked" => { report.issues.push(SyncIssue { path: s.path.clone(), message: s.message.clone() }) }
+                "erase" => {
+                    if set_aside(dir, c.folder, s) { agree(mut memory.base, s.path, ""); report.erased.push(s.path.clone()) }
+                    else { again = true }
+                }
+                "push" => {
+                    let bytes = std.sys.Fs.read("${c.folder}/${s.path}") ?? { again = true; continue }
+                    if digest(bytes) != s.local { again = true; continue }
+                    let up = "$stage/send-${jobs.len()}"
+                    if (try std.sys.Fs.write_atomic(up, bytes)).ok() is .None { fail SyncStop { state: "error", message: "Cannot write to the profile." } }
+                    jobs.push(Transfer { verb: "PUT", path: s.path.clone(), upload: up, headers: [over, "Hematite-Version: ${s.local}", "Content-Type: text/markdown"] })
+                    work.push(s.clone())
+                }
+                "retire" => { jobs.push(Transfer { verb: "DELETE", path: s.path.clone(), headers: [over] }); work.push(s.clone()) }
+                _ => { jobs.push(Transfer { verb: "GET", path: s.path.clone() }); work.push(s.clone()) }
+            }
+        }
+        let got = if jobs.is_empty() { [] } else { transfer(c, token, stage, jobs)? }
+        for s in work { if s.op == "pull" || s.op == "conflict" { memory.arriving.push(NoteVersion { path: s.path.clone(), version: s.remote.clone() }) } }
+        if !memory.arriving.is_empty() && !atomic("$dir/sync-state.json", std.json.encode(memory)) { fail SyncStop { state: "error", message: "Cannot write to the profile." } }
+        for i in 0..work.len() {
+            let s = work[i]
+            let status = got[i].status
+            // Another device was faster, or a lost reply already landed.
+            if status == 412 || status == 404 { again = true; continue }
+            if status != 200 { report.issues.push(SyncIssue { path: s.path.clone(), message: refusal(status) }); continue }
+            if !keys.scope.is_empty() && (s.op == "push" || s.op == "retire") {
+                let .Some(rec) = jobs[i].record else { fail bad_seal() }
+                let receipt = std.json.decode<StoredVersion>(read_file(got[i].file)) ?? fail bad_seal()
+                if receipt.version != rec.version { fail bad_seal() }
+                records.insert(rec.id.clone(), rec.clone())
+                memory.etag = ""
+            }
+            if s.op == "push" { agree(mut memory.base, s.path, s.local); report.pushed.push(s.path.clone()); continue }
+            if s.op == "retire" { agree(mut memory.base, s.path, ""); report.retired.push(s.path.clone()); continue }
+            let bytes = std.sys.Fs.read(got[i].file) ?? { again = true; continue }
+            if !keys.scope.is_empty() {
+                let .Some(rec) = jobs[i].record else { fail bad_seal() }
+                if !got[i].etag.is_empty() && got[i].etag != rec.version { again = true; continue }
+                bytes = open_body(keys, rec, bytes)?
+                if digest(bytes) != s.remote || (try std.text.from_utf8_slice(bytes)).is_err() { fail bad_seal() }
+            } else if digest(bytes) != s.remote { again = true; continue }
+            if s.op == "conflict" {
+                let mine = std.sys.Fs.read("${c.folder}/${s.path}") ?? { again = true; continue }
+                let held = version_at("${c.folder}/${s.copy}")
+                if digest(mine) != s.local { again = true; continue }
+                if held != s.local && !(held.is_empty() && settle(dir, c.folder, SyncStep { op: "pull", path: s.copy.clone() }, mine)) {
+                    report.issues.push(SyncIssue { path: s.path.clone(), message: "Could not keep both versions. Your text is untouched." })
+                    continue
+                }
+                again = true
+            }
+            if !settle(dir, c.folder, s, bytes) {
+                if version_at("${c.folder}/${s.path}") == s.local { report.issues.push(SyncIssue { path: s.path.clone(), message: "Cannot write this note." }) }
+                else { again = true }
+                continue
+            }
+            agree(mut memory.base, s.path, s.remote)
+            if s.op == "conflict" { report.conflicts.push(s.copy.clone()) } else { report.pulled.push(s.path.clone()) }
+        }
+        if !keys.scope.is_empty() && memory.etag.is_empty() {
+            memory.sealed.clear()
+            for (_, entry) in records.entries() { memory.sealed.push(entry.clone()) }
+        }
+        memory.arriving.clear()
+        let _ = atomic("$dir/sync-state.json", std.json.encode(memory))
+    }
+    if plan.steps.is_empty() { let _ = atomic("$dir/sync-state.json", std.json.encode(memory)) }
+    again
+}
+priv fn sync_now(dir: str, deletes: bool) -> SyncReport needs { Mac, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let r = SyncReport { state: "ok", message: "" }
+    let stage = "$dir/runtime/sync"
+    try {
+        let c = sync_config(dir)?
+        let auth = sync_credentials(dir, c)?
+        let keys = pairing_keys(c, auth)?
+        let memory = sync_memory(dir, c)
+        let _ = cleared(stage)
+        if !mkdirs(stage) { fail SyncStop { state: "error", message: "Cannot write to the profile." } }
+        let again = true
+        for _ in 0..4 {
+            again = sync_round(dir, c, auth.token, keys, stage, deletes, mut memory, mut r)?
+            if !again { break }
+        }
+        if again { r.state = "pending"; r.message = "Notes kept changing during the sync. Run it again." }
+        else if !r.issues.is_empty() { r.state = "attention"; r.message = "${r.issues.len()} notes need attention." }
+        else {
+            let n = r.pulled.len() + r.pushed.len() + r.erased.len() + r.retired.len()
+            r.message = if n == 0 && r.conflicts.is_empty() { "Up to date" } else { "Synced $n ${if n == 1 { "change" } else { "changes" }}" }
+            if !r.conflicts.is_empty() { r.message.push(". Kept both versions of ${r.conflicts.len()} notes.") }
+        }
+    } catch { SyncStop { state, message } => { r.state = state.clone(); r.message = message.clone() } }
+    let _ = cleared(stage)
+    r.at = std.time.format_rfc3339(std.sys.Clock.wall())
+    r.milliseconds = (std.sys.Clock.now() - start) / 1000000
+    if r.state != "off" { let _ = atomic("$dir/sync-status.json", std.json.encode_pretty(r)) }
+    r
+}
+priv fn sync_reply(r: SyncReport) -> Reply {
+    Reply { ok: one(r.state, "ok attention pending"), message: r.message.clone(), data: std.json.encode(r) }
+}
+priv fn sync_status(dir: str) -> Reply needs { std.sys.Fs } {
+    let s = SyncStatus { configured: false, token: valid_token(read_file("$dir/sync-token").trim()), config: SyncConfig { endpoint: "", vault: "", folder: "" }, notes: 0, pending: [], last: SyncReport {} }
+    try {
+        s.config = sync_config(dir)?
+        s.encrypted = !s.config.encryption.is_empty()
+        let auth = sync_credentials(dir, s.config)?
+        let _ = pairing_keys(s.config, auth)?
+        s.token = true
+        s.configured = true
+        let memory = sync_memory(dir, s.config)
+        let here = local_versions(s.config)?
+        s.notes = here.len()
+        // Compare with the last agreement. This never touches the network.
+        for step in sync_plan(SyncInput { base: memory.base.clone(), local: here, remote: memory.base.clone() }).steps {
+            s.pending.push(SyncPending { path: step.path.clone(), change: if step.op == "retire" { "deleted" } else { "edited" } })
+        }
+        s.last = std.json.decode<SyncReport>(read_file("$dir/sync-status.json")) ?? SyncReport {}
+    } catch { SyncStop { state, message } => return if state == "off" { yes(message, std.json.encode(s)) } else { no(message) } }
+    yes(if s.pending.is_empty() { s.last.message.clone() } else { if s.pending.len() == 1 { "1 change waits for the next sync." } else { "${s.pending.len()} changes wait for the next sync." } }, std.json.encode(s))
+}
+priv fn sync_pair(dir: str, address: str) -> Reply needs { std.sys.Fs, Mac } {
+    let p = SyncPairing { endpoint: "", vault: "", token: "" }
+    try {
+        let c = sync_config(dir)?
+        let auth = sync_credentials(dir, c)?
+        let _ = pairing_keys(c, auth)?
+        p = pairing_text(c, auth)
+        if !address.is_empty() {
+            c.endpoint = address.clone()
+            let problem = sync_problem(c)
+            if !problem.is_empty() { fail SyncStop { state: "setup", message: problem } }
+            p.endpoint = address.clone()
+        } else if loopback(c.endpoint) {
+            fail SyncStop { state: "setup", message: "The iPhone cannot reach ${c.endpoint}. Add its https address: hematite sync pair https://HOST" }
+        }
+    } catch { SyncStop { message, .. } => return no(message) }
+    let board = msg(cls("NSPasteboard"), "generalPasteboard")
+    let _ = msg(board, "clearContents")
+    // Clipboard managers that honor this marker leave the token out of their history.
+    let _ = msg(board, "setString:forType:", ns("1"), ns("org.nspasteboard.ConcealedType"))
+    if msg(board, "setString:forType:", ns(std.json.encode(p)), ns("public.utf8-plain-text")) == 0 { return no("Cannot use the clipboard.") }
+    yes(if p.encryption.is_empty() { "Unencrypted setup and token copied. Run sync encrypt for end-to-end encryption." } else { "Private setup copied. Paste it in iPhone Settings. It contains the vault key and token. Clear the clipboard after pairing." })
+}
+priv fn sync_run(dir: str, a: Vec<str>) -> Reply needs { Mac, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let deletes = arg(a, 2) == "--allow-deletes"
+    if a.len() > 3 || (a.len() == 3 && !deletes) { return no("Use sync now [--allow-deletes].") }
+    let lock = std.sys.Fs.lock_path("$dir/runtime/sync.lock") ?? return no("Cannot lock the profile.")
+    let r = sync_now(dir, deletes)
+    std.sys.Fs.Lock.release(move lock)
+    sync_reply(r)
+}
+priv fn sync_command(dir: str, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs } {
+    match arg(a, 1) {
+        "status" => sync_status(dir)
+        "pair" => sync_pair(dir, arg(a, 2))
+        "off" => {
+            let lock = std.sys.Fs.lock_path("$dir/runtime/sync.lock") ?? return no("Cannot lock the profile.")
+            if (std.sys.Fs.exists("$dir/sync-secret") ?? true) && arg(a, 2) != "--forget-key" {
+                std.sys.Fs.Lock.release(move lock)
+                return no("Back up the key with sync export PATH.json first. Then run sync off --forget-key to remove this device's copy.")
+            }
+            let r = yes("Sync is off. Notes stay here and on the server.")
+            for file in ["sync.json", "sync-token", "sync-secret", "sync-state.json", "sync-status.json"] {
+                if !forget_file("$dir/$file") { r = no("Cannot remove $file."); break }
+            }
+            std.sys.Fs.Lock.release(move lock)
+            r
+        }
+        _ => no("Run sync setup, encrypt, export or join directly in a terminal.")
+    }
+}
+// Commands sent to a window or a batch. Network work continues in a child
+// process, so a slow server never freezes the editor.
+priv fn sync_inside(m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs } {
+    if arg(a, 1) == "watch" { return no("Run hematite sync watch in its own terminal.") }
+    if arg(a, 1, "now") != "now" { return sync_command(m.dir, a) }
+    if !(std.sys.Fs.exists("${m.dir}/sync.json") ?? false) { return no("Sync is not set up. Run hematite sync setup in a terminal.") }
+    let words: Vec<str> = ["--profile", m.dir.clone()]
+    for w in a { words.push(w.clone()) }
+    if !spawn_self(words) { return no("Could not start the sync.") }
+    yes("Syncing. Check sync status for the result.")
+}
+priv fn sync_main(o: Options) -> u8 needs { std.sys.Random, Mac, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let folder = o.root.clone()
+    if one(arg(o.args, 1), "setup join") {
+        // Like any other command, --vault also opens that folder in the
+        // profile. A running window keeps its own vault.
+        if std.sys.Fs.try_lock_path("${o.dir}/runtime/service.lock")? is .Some(lock) {
+            let m = Model { dir: o.dir.clone(), notes: [] }
+            let r = bootstrap(mut m, folder)
+            std.sys.Fs.Lock.release(move lock)
+            if !r.ok { std.sys.Stdio.write_out("${result(r)}\n")?; return 1 }
+        }
+        if folder.is_empty() { folder = (std.json.decode<Workspace>(read_file("${o.dir}/workspace.json")) ?? Workspace {}).vault.clone() }
+    }
+    if arg(o.args, 1) != "watch" {
+        let r = if arg(o.args, 1, "now") == "now" { sync_run(o.dir, o.args) } else if one(arg(o.args, 1), "setup join encrypt export") { setup_command(o.dir, folder, o.args) } else { sync_command(o.dir, o.args) }
+        std.sys.Stdio.write_out("${result(r)}\n")?
+        return if r.ok { 0 } else { 1 }
+    }
+    let pause = std.num.parse_u64(arg(o.args, 2, "5")) ?? 0
+    if !in_range(pause, 1, 3600) || o.args.len() > 3 { std.sys.Stdio.write_out("${result(no("Use sync watch [seconds], 1 to 3600."))}\n")?; return 1 }
+    let shown = ""
+    loop {
+        let pool = msg(cls("NSAutoreleasePool"), "new")
+        let r = sync_run(o.dir, ["sync", "now"])
+        let _ = msg(pool, "drain")
+        if r.message != "Up to date" && r.message != shown || shown.is_empty() { std.sys.Stdio.write_out("${result(r)}\n")? }
+        shown = r.message.clone()
+        if r.data.contains("\"state\":\"off\"") || r.data.contains("\"state\":\"setup\"") || r.data.contains("\"state\":\"held\"") { return 1 }
+        std.time.sleep(std.time.millis((pause * 1000).to_i64()))
+    }
+}

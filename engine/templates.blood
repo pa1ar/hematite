@@ -1,0 +1,32 @@
+namespace hematite
+
+priv fn templates(m: Model) -> Vec<str> {
+    let list: Vec<str> = []
+    for n in m.notes {
+        if n.path.starts_with("${m.prefs.templateFolder}/") { list.push(n.path.clone()) }
+    }
+    list.sort()
+    list
+}
+priv fn render_template(m: Model, template: str, path: str) -> Reply needs { Mac } {
+    let rel = if template.starts_with("${m.prefs.templateFolder}/") { template.clone() } else { "${m.prefs.templateFolder}/$template" }
+    let i = find_note(m.notes, rel)
+    if i == m.notes.len() { return no("Choose a template under ${m.prefs.templateFolder}.") }
+    let f = msg(cls("NSDateFormatter"), "new")
+    set(f, "setDateFormat:", ns("HH:mm"))
+    let time = string(msg(f, "stringFromDate:", msg(cls("NSDate"), "date")))
+    release(f)
+    let text = m.notes[i].text.replace("{{date}}", today()).replace("{{time}}", time).replace("{{title}}", name(path))
+    yes("Template", std.json.encode(text))
+}
+priv fn template_command(mut m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs } {
+    let op = arg(a, 1, "list")
+    if op == "list" { return yes(m.prefs.templateFolder, std.json.encode(templates(m))) }
+    if op == "insert" { return no("Use --show to insert a template at the cursor. Use template new to create a note offline.") }
+    if !one(op, "new render") { return no("Use template list, render, new or insert.") }
+    let target = arg(a, 3, if op == "new" { "" } else { active(m.space).target.clone() })
+    let r = render_template(m, arg(a, 2), target)
+    if !r.ok || op == "render" { return r }
+    let text = std.json.decode<str>(r.data) ?? return no("Invalid template.")
+    note_command(mut m, ["new", target, text])
+}

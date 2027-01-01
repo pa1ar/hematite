@@ -1,0 +1,180 @@
+namespace hematite
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+priv fn atomic(path: str, text: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))).ok() is .Some(_)
+}
+priv fn mkdirs(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.make_dir_all(path)).ok() is .Some(_)
+}
+// The window and a sync in another process each compare a note with what they
+// expect and then replace it. Holding this lock keeps the two steps together.
+priv fn notes_lock(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    if !mkdirs("$dir/runtime") { return .None }
+    (try std.sys.Fs.lock_path("$dir/runtime/notes.lock")).ok()
+}
+priv fn exclusive(path: str, text: str) -> bool needs { Mac } {
+    let bytes = msg(ns(text), "dataUsingEncoding:", 4)
+    msg(bytes, "writeToFile:options:error:", ns(path), 2, 0) != 0
+}
+priv fn abs_path(path: str) -> str needs { Mac } {
+    let v = msg(ns(path), "stringByExpandingTildeInPath")
+    if msg(v, "isAbsolutePath") == 0 {
+        let cwd = msg(msg(cls("NSFileManager"), "defaultManager"), "currentDirectoryPath")
+        v = msg(cwd, "stringByAppendingPathComponent:", v)
+    }
+    string(msg(v, "stringByStandardizingPath"))
+}
+priv fn new_id() -> str needs { Mac } {
+    string(msg(msg(cls("NSUUID"), "UUID"), "UUIDString"))
+}
+priv fn today() -> str needs { Mac } {
+    let f = msg(cls("NSDateFormatter"), "new")
+    set(f, "setDateFormat:", ns("yyyy-MM-dd"))
+    let date = string(msg(f, "stringFromDate:", msg(cls("NSDate"), "date")))
+    let _ = msg(f, "release")
+    date
+}
+priv fn seed(dir: str) -> str needs { Mac } {
+    let root = "$dir/Fieldwork"
+    let fm = msg(cls("NSFileManager"), "defaultManager")
+    if msg(fm, "fileExistsAtPath:", ns(root)) == 0 {
+        let binary = string(msg(msg(msg(cls("NSBundle"), "mainBundle"), "executablePath"), "stringByResolvingSymlinksInPath"))
+        if binary.ends_with("/Contents/MacOS/Hematite") {
+            let from = "${parent(parent(binary))}/Resources/Fieldwork"
+            let _ = msg(fm, "copyItemAtPath:toPath:error:", ns(from), ns(root), 0)
+        } else {
+            let _ = msg(fm, "createDirectoryAtPath:withIntermediateDirectories:attributes:error:", ns(root), 1, 0, 0)
+        }
+    }
+    root
+}
+priv fn load_notes(mut m: Model, root: str) -> bool needs { std.sys.Fs } {
+    let files: Vec<Note> = []
+    if (try scan(root, "", mut files)).ok() is .None { return false }
+    files.sort_by_key { n => n.path.clone() }
+    m.notes = move files
+    m.serial += 1
+    true
+}
+priv fn change_vault(mut m: Model, path: str) -> Reply needs { Mac, std.sys.Fs } {
+    if path.is_empty() || path.contains("\0") { return no("Choose a vault folder.") }
+    let root = abs_path(path)
+    if root == "/" || !load_notes(mut m, root) { return no("Could not read the vault. Choose a folder with UTF-8 Markdown files.") }
+    let w = Workspace { vault: root.clone() }
+    if !m.notes.is_empty() {
+        let demo = find_note(m.notes, "Expeditions/The sound of ice.md")
+        w.left.target = m.notes[if demo < m.notes.len() { demo } else { 0 }].path.clone()
+    }
+    w.left.mode = m.prefs.defaultMode.clone()
+    m.space = move w
+    yes("Opened $root", std.json.encode(m.space))
+}
+priv fn persist(mut m: Model) -> Reply needs { std.sys.Fs, Mac } {
+    let bad = validate_space(m.space)
+    if !bad.is_empty() { return no(bad) }
+    let invalid = validate_prefs(m.prefs)
+    if !invalid.is_empty() { return no(invalid) }
+    if read_file("${m.dir}/workspace.json") != m.savedSpace || read_file("${m.dir}/settings.json") != m.savedPrefs {
+        return no("The profile changed on disk. Reload the latest changes before saving.")
+    }
+    let layout = std.json.encode_pretty(m.space)
+    let prefs = std.json.encode_pretty(m.prefs)
+    if layout != m.savedSpace {
+        let file = "${m.dir}/workspace.json"
+        if !atomic(file, layout) { return no("Cannot write $file") }
+        m.savedSpace = layout
+    }
+    if prefs != m.savedPrefs {
+        let file = "${m.dir}/settings.json"
+        if !atomic(file, prefs) { return no("Cannot write $file") }
+        m.savedPrefs = prefs
+    }
+    yes("Saved")
+}
+priv fn refresh_config(mut m: Model, requested: str = "") -> Reply needs { Mac, std.sys.Fs } {
+    let settings = std.sys.Fs.read_text("${m.dir}/settings.json") ?? return no("Cannot read settings.json")
+    let layout = std.sys.Fs.read_text("${m.dir}/workspace.json") ?? return no("Cannot read workspace.json")
+    let css = std.sys.Fs.read_text("${m.dir}/theme.css") ?? return no("Cannot read theme.css")
+    let commands = std.sys.Fs.read_text("${m.dir}/commands.json") ?? return no("Cannot read commands.json")
+    if layout == m.savedSpace && settings == m.savedPrefs && css == m.css && commands == m.savedCommands { return yes("") }
+    let custom = std.json.decode<Vec<Custom>>(commands) ?? return no("Invalid commands.json. Fix the file to reload.")
+    let problem = validate_custom(custom)
+    if !problem.is_empty() { return no(problem) }
+    let w = std.json.decode<Workspace>(layout) ?? return no("Invalid workspace.json. Fix the file to reload.")
+    let prefs = std.json.decode<Settings>(settings) ?? return no("Invalid settings.json. Fix the file to reload.")
+    let css_error = styled(prefs, css).error
+    if !css_error.is_empty() { return no(css_error) }
+    let err = validate_space(w)
+    if !err.is_empty() { return no(err) }
+    let msg = validate_prefs(prefs)
+    if !msg.is_empty() { return no(msg) }
+    if (requested.is_empty() || requested == w.vault) && w.vault != m.space.vault && !load_notes(mut m, w.vault) { return no("Could not load vault from workspace.json.") }
+    m.space = w
+    m.prefs = prefs
+    m.css = css
+    m.custom = custom
+    m.savedCommands = commands
+    m.savedPrefs = settings
+    m.savedSpace = layout
+    m.serial += 1
+    yes("Reloaded preferences")
+}
+priv fn bootstrap(mut m: Model, requested: str) -> Reply needs { Mac, std.sys.Fs } {
+    let settings = "${m.dir}/settings.json"
+    let layout = "${m.dir}/workspace.json"
+    let css = "${m.dir}/theme.css"
+    if !(std.sys.Fs.exists(settings) ?? true) && !exclusive(settings, std.json.encode_pretty(m.prefs)) { return no("Could not create settings.json") }
+    if !(std.sys.Fs.exists(css) ?? true) && !exclusive(css, "/* Optional native style overrides. Try :root { --accent: #73c5a6; } */\n") { return no("Could not create theme.css") }
+    let commands = "${m.dir}/commands.json"
+    if !(std.sys.Fs.exists(commands) ?? true) && !exclusive(commands, std.json.encode_pretty(starter_commands())) { return no("Could not create commands.json") }
+    if !(std.sys.Fs.exists(layout) ?? true) {
+        m.prefs = std.json.decode<Settings>(read_file(settings)) ?? return no("Invalid settings.json")
+        let v = change_vault(mut m, if requested.is_empty() { seed(m.dir) } else { requested.clone() })
+        if !v.ok { return v }
+        if !exclusive(layout, std.json.encode_pretty(m.space)) { return no("Could not create workspace.json") }
+    }
+    let cfg = refresh_config(mut m, requested)
+    if !cfg.ok { return cfg }
+    if !requested.is_empty() && requested != m.space.vault {
+        let r = change_vault(mut m, requested)
+        if !r.ok { return r }
+        return persist(mut m)
+    }
+    yes("Ready")
+}
+priv fn write_note(mut m: Model, path: str, text: str, previous: str) -> Reply needs { std.sys.Fs } {
+    let lock = notes_lock(m.dir) ?? return no("Cannot lock the profile.")
+    let r = replace_note(mut m, path, text, previous)
+    std.sys.Fs.Lock.release(move lock)
+    r
+}
+priv fn replace_note(mut m: Model, path: str, text: str, previous: str) -> Reply needs { std.sys.Fs } {
+    if !safe_file(m.space.vault, path) || !path.ends_with(".md") || text.contains("\0") { return no("Unsafe note path or invalid text.") }
+    let full = "${m.space.vault}/$path"
+    let i = find_note(m.notes, path)
+    if i == m.notes.len() || m.notes[i].path != path { return no("Note not found: $path") }
+    let disk = std.sys.Fs.read_text(full) ?? return no("Cannot read $path")
+    if disk != previous { return no("Conflict in $path. Inspect draft, then use resolve copy or resolve reload.") }
+    if text == disk { return yes("Unchanged") }
+    if !atomic(full, text) { return no("Cannot save $path") }
+    let note = parse(path, text)
+    if (try std.sys.Fs.lstat(full)).ok() is .Some(st) { note.modified = st.modified.ns }
+    let _ = m.notes.replace(i, move note) ?? return no("Index changed. Reload the vault.")
+    m.serial += 1
+    yes("Saved $path", std.json.encode(path))
+}
+priv fn create_note(mut m: Model, input: str, body: str) -> Reply needs { Mac, std.sys.Fs } {
+    let path = if input.ends_with(".md") { input.clone() } else { "$input.md" }
+    if !safe_file(m.space.vault, path) || body.contains("\0") { return no("Use a relative Markdown path inside the vault.") }
+    let full = "${m.space.vault}/$path"
+    if !mkdirs(parent(full)) || !exclusive(full, body) { return no("File exists or cannot be created: $path") }
+    m.created.push((path.clone(), body.clone()))
+    let note = parse(path, body)
+    if (try std.sys.Fs.lstat(full)).ok() is .Some(st) { note.modified = st.modified.ns }
+    m.notes.push(note)
+    m.serial += 1
+    yes("Created $path", std.json.encode(path))
+}

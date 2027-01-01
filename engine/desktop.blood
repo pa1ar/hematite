@@ -1,0 +1,55 @@
+namespace hematite
+
+priv fn name(path: str) -> str {
+    let parts = path.split("/")
+    let leaf = parts[parts.len() - 1]
+    if leaf.ends_with(".md") { leaf[0..leaf.len() - 3].clone() } else { leaf.clone() }
+}
+priv fn desktop(mut m: Model, shot: str) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let d = window()
+    d.focus = "pane"
+    draw(mut d, m)
+    watch_vault(mut d, m.space.vault)
+    set(d.win, "makeKeyAndOrderFront:", 0)
+    set(d.app, "activateIgnoringOtherApps:", 1)
+    let _ = msg(d.win, "display")
+    let dir = "${m.dir}/runtime"
+    let _ = atomic("$dir/request", "")
+    let _ = atomic("$dir/session", d.token)
+    if (try std.sys.Stdio.write_out("ready\n")).ok() is .None { std.sys.Stdio.eprintln("No startup signal recipient") }
+    if !shot.is_empty() { let _ = snap(d.root, shot, d.geometry.width, d.geometry.height); return }
+    while d.running {
+        let pool = msg(cls("NSAutoreleasePool"), "new")
+        let until = msg(cls("NSDate"), "dateWithTimeIntervalSinceNow:", 0, 0, 0, 0, 0.075)
+        let event = msg(d.app, "nextEventMatchingMask:untilDate:inMode:dequeue:", std.u64.MAX, until, ns("kCFRunLoopDefaultMode"), 1)
+        if event != 0 { handle_event(mut d, mut m, event) }
+        else if d.refreshPending { d.render = true }
+        d.tick += 1
+        if d.tick % 5 == 0 || event == 0 {
+            let g = measure(d, m)
+            if g.width != d.geometry.width || g.height != d.geometry.height { d.render = true }
+            if d.tick % 4 == 0 {
+                let saved = flush(mut m, mut d)
+                if saved.ok {
+                    let r = refresh_live(mut d, mut m)
+                    if r.ok && !d.render {
+                        monitor_pages(mut d, mut m)
+                        external_edits(mut d, mut m)
+                    }
+                }
+            }
+            if d.render { draw(mut d, m) }
+            receive(mut d, mut m)
+        }
+        if d.render { draw(mut d, m) }
+        if m.space.vault != d.watched { watch_vault(mut d, m.space.vault) }
+        let _ = msg(d.app, "updateWindows")
+        if msg(d.win, "isVisible") == 0 && msg(d.win, "isMiniaturized") == 0 && msg(d.app, "isHidden") == 0 {
+            let r = flush(mut m, mut d)
+            if r.ok { d.running = false } else { set(d.win, "makeKeyAndOrderFront:", 0) }
+        }
+        let _ = msg(pool, "drain")
+    }
+    unwatch(mut d)
+    let _ = msg(d.win, "close")
+}

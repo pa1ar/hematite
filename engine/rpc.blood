@@ -1,0 +1,165 @@
+namespace hematite
+
+// A profile owns one writer. CLI clients serialize the request slot with a
+// separate lock. Session IDs prevent a crashed app's request from replaying.
+@derive(std.Json)
+pub struct Request {
+    pub session: str
+    pub token: str
+    pub foreground: bool = false
+    pub vault: str
+    pub args: Vec<str>
+}
+priv struct Options {
+    dir: str
+    root: str
+    show: bool = false
+    desktop: bool = false
+    args: Vec<str>
+    error: str = ""
+    shot: str = ""
+}
+priv fn parse_options() -> Options needs { std.sys.Env, Mac, std.sys.Stdio } {
+    let a = std.os.args()
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let dir = std.sys.Env.var_non_empty("HEMATITE_HOME") ?? "$home/Library/Application Support/Hematite"
+    let o = Options { dir: abs_path(dir), root: std.sys.Env.var_non_empty("HEMATITE_VAULT") ?? "", desktop: a.is_empty(), args: [], shot: std.sys.Env.var_non_empty("HEMATITE_SHOT") ?? "" }
+    let i: u64 = 0
+    let flags = true
+    while i < a.len() {
+        let v = a[i]
+        i += 1
+        if flags && v == "--" { flags = false; continue }
+        if flags && (v == "--vault" || v == "--profile") {
+            if i == a.len() || a[i].is_empty() { o.error = "$v needs a directory"; return o }
+            if v == "--vault" { o.root = abs_path(a[i]) } else { o.dir = abs_path(a[i]) }
+            i += 1
+        } else if flags && v == "--show" { o.show = true }
+        else if flags && v == "--desktop" { o.desktop = true }
+        else if flags && v == "--stdin" {
+            let text = (try std.sys.Stdio.read_all_bytes(16777216)).ok() ?? { o.error = "Unable to read stdin"; return o }
+            o.args.push(text.to_str() ?? { o.error = "Expected UTF-8 input"; return o })
+        } else if flags && v == "--json" { continue }
+        else if flags && v.starts_with("-psn_") { o.desktop = true }
+        else { o.args.push(v.clone()) }
+    }
+    for arg in o.args { if arg.contains("\0") { o.error = "NUL is not accepted in text arguments."; return o } }
+    if !o.root.is_empty() { o.root = abs_path(o.root) }
+    if o.args.is_empty() { o.args.push("status") }
+    // Resolve paths where the client was invoked, even with an existing GUI.
+    if o.args[0] == "vault" && !arg(o.args, 1).is_empty() { o.args[1] = abs_path(o.args[1]) }
+    if o.args[0] == "plugin" && arg(o.args, 1) == "enable" && !arg(o.args, 2).is_empty() { o.args[2] = abs_path(o.args[2]) }
+    o
+}
+priv fn initial_vault(o: Options) -> str {
+    if o.root.is_empty() && arg(o.args, 0) == "vault" { arg(o.args, 1) } else { o.root.clone() }
+}
+priv fn launch(o: Options) -> bool needs { Mac } {
+    let words: Vec<str> = ["--desktop", "--profile", o.dir.clone()]
+    let root = initial_vault(o)
+    if !root.is_empty() { words.push("--vault"); words.push(root) }
+    spawn_self(words)
+}
+priv fn spawn_self(words: Vec<str>) -> bool needs { Mac } {
+    let task = msg(cls("NSTask"), "new")
+    let binary = msg(msg(msg(cls("NSBundle"), "mainBundle"), "executablePath"), "stringByResolvingSymlinksInPath")
+    set(task, "setExecutableURL:", msg(cls("NSURL"), "fileURLWithPath:", binary))
+    let args = msg(cls("NSMutableArray"), "array")
+    for s in words { set(args, "addObject:", ns(s)) }
+    set(task, "setArguments:", args)
+    let null = msg(cls("NSFileHandle"), "fileHandleWithNullDevice")
+    set(task, "setStandardOutput:", null)
+    set(task, "setStandardError:", null)
+    set(task, "setStandardInput:", null)
+    let started = msg(task, "launchAndReturnError:", 0)
+    let _ = msg(task, "release")
+    started != 0
+}
+priv fn private_runtime(dir: str) -> bool needs { std.sys.Fs, Mac } {
+    let path = "$dir/runtime"
+    if !mkdirs(path) { return false }
+    let stat = std.sys.Fs.lstat(path) ?? return false
+    if !(stat.kind is .Dir) { return false }
+    let perms = msg(cls("NSNumber"), "numberWithInt:", 448)
+    let attrs = msg(cls("NSDictionary"), "dictionaryWithObject:forKey:", perms, ns("NSFilePosixPermissions"))
+    msg(msg(cls("NSFileManager"), "defaultManager"), "setAttributes:ofItemAtPath:error:", attrs, ns(path), 0) != 0
+}
+priv fn submit(o: Options, session: str) -> (bool, str) needs { std.sys.Fs, Mac, std.sys.Clock } {
+    let id = new_id()
+    let req = Request { session: session.clone(), token: id.clone(), foreground: o.show || o.desktop, vault: o.root.clone(), args: o.args.clone() }
+    let dir = "${o.dir}/runtime"
+    if !atomic("$dir/request", std.json.encode(req)) { return (false, result(no("Could not send command."))) }
+    let attempts: u64 = if one(arg(o.args, 0), "git batch") { 33000 } else { 1500 }
+    for tick in 0..attempts {
+        let reply = read_file("$dir/reply")
+        if reply.starts_with("$id\n") {
+            let payload = reply[id.len() + 1..reply.len()].clone()
+            let _ = atomic("$dir/reply", "")
+            return (payload.starts_with("{\"ok\":true"), payload)
+        }
+        if read_file("$dir/session") != session { break }
+        if tick > 0 && tick % 50 == 0 {
+            if (std.sys.Fs.try_lock_path("$dir/service.lock") ?? break) is .Some(lock) {
+                std.sys.Fs.Lock.release(move lock)
+                break
+            }
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    (false, result(no("No reply. Check status before retrying a write.")))
+}
+priv fn client(o: Options) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, Mac, std.sys.Process } fails { std.sys.IoError } {
+    let dir = "${o.dir}/runtime"
+    if std.sys.Fs.try_lock_path("$dir/service.lock")? is .Some(lock) {
+        if o.show || arg(o.args, 0) == "launch" {
+            let _ = atomic("$dir/session", "")
+            std.sys.Fs.Lock.release(move lock)
+            if !launch(o) { return (false, result(no("Could not launch the desktop."))) }
+        } else {
+            let m = Model { dir: o.dir.clone(), notes: [] }
+            let r = bootstrap(mut m, initial_vault(o))
+            let response = if !r.ok { r } else if arg(o.args, 0) == "batch" { offline_batch(mut m, o.args) } else { run(mut m, o.args) }
+            std.sys.Fs.Lock.release(move lock)
+            return (response.ok, result(response))
+        }
+    }
+    for _ in 0..500 {
+        let session = read_file("$dir/session")
+        if !session.is_empty() { return submit(o, session) }
+        std.time.sleep(std.time.millis(20))
+    }
+    (false, result(no("The desktop did not start. Check your vault path and profile files.")))
+}
+priv fn start(o: Options) -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Clock, Mac, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if !o.error.is_empty() || !private_runtime(o.dir) {
+        std.sys.Stdio.write_out(result(no(if o.error.is_empty() { "Cannot create private profile." } else { o.error.clone() })))?
+        return 1
+    }
+    let dir = "${o.dir}/runtime"
+    if o.desktop {
+        if std.sys.Fs.try_lock_path("$dir/service.lock")? is .Some(lock) {
+            let m = Model { dir: o.dir.clone(), notes: [] }
+            let r = bootstrap(mut m, initial_vault(o))
+            if r.ok { desktop(mut m, o.shot) } else { std.sys.Stdio.eprintln(r.message) }
+            let _ = atomic("$dir/session", "")
+            std.sys.Fs.Lock.release(move lock)
+            return if r.ok { 0 } else { 1 }
+        }
+    }
+    // Sync talks to the folder and the server, so it never waits for the window.
+    if arg(o.args, 0) == "sync" { return sync_main(o)? }
+    let guard = std.sys.Fs.lock_path("$dir/client.lock")?
+    let response = try client(o)
+    std.sys.Fs.Lock.release(move guard)
+    let (ok, output) = response?
+    std.sys.Stdio.write_out("$output\n")?
+    if ok { 0 } else { 1 }
+}
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, Mac } {
+        let pool = msg(cls("NSAutoreleasePool"), "new")
+        let code = start(parse_options())?
+        let _ = msg(pool, "drain")
+        code
+    }
+}

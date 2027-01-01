@@ -1,0 +1,238 @@
+namespace hematite
+
+priv fn file_hits(m: Model, query: str, quick: bool, scoped: bool) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let q = std.text.lower(query)
+    for i in 0..m.notes.len() {
+        let n = m.notes[i]
+        let scope = m.space.scope
+        if scoped && !scope.is_empty() {
+            if scope == "pins" {
+                if !m.space.pins.contains(n.path) { continue }
+            } else if scope.starts_with("#") {
+                if !n.tags.contains(scope) { continue }
+            } else if !n.path.starts_with("$scope/") { continue }
+        }
+        if quick {
+            if match_rank(n.path, q) >= 4 { continue }
+        } else if !q.is_empty() && !std.text.lower(n.path).contains(q) && !std.text.lower(n.text).contains(q) { continue }
+        ids.push(i)
+    }
+    ids.sort_by_key { i => m.notes[i].path.clone() }
+    if quick && !q.is_empty() {
+        ids.sort_by_key { i => match_rank(name(m.notes[i].path), q) }
+    } else {
+        if m.space.order == "recent" { ids.sort_by_key { i => 0 - m.notes[i].modified } }
+        if m.space.order == "words" { ids.sort_by_key { i => std.u64.MAX - m.notes[i].words } }
+        ids.sort_by_key { i => !m.space.pins.contains(m.notes[i].path) }
+    }
+    ids
+}
+priv fn paths_for(m: Model, query: str, quick: bool, scoped: bool) -> Reply {
+    let out: Vec<str> = []
+    for i in file_hits(m, query, quick, scoped) { out.push(m.notes[i].path.clone()) }
+    yes("${out.len()} notes", std.json.encode(out))
+}
+priv fn scopes(m: Model) -> Vec<str> {
+    let folders: Vec<str> = []
+    let tags: Vec<str> = []
+    for n in m.notes {
+        let parts = n.path.split("/")
+        for i in 1..parts.len() {
+            let path = std.text.join(parts.slice(0, i), "/")
+            if !folders.contains(path) { folders.push(path) }
+        }
+        for tag in n.tags { if !tags.contains(tag) { tags.push(tag.clone()) } }
+    }
+    folders.sort()
+    tags.sort()
+    for tag in tags { folders.push(tag.clone()) }
+    folders
+}
+priv fn preview(n: Note) -> str {
+    let front = n.text.starts_with("---\n")
+    let first = true
+    for line in n.text.lines() {
+        if front {
+            if !first && line.trim() == "---" { front = false }
+            first = false
+            continue
+        }
+        let s = line.trim()
+        if !s.is_empty() && !s.starts_with("#") { return s.replace("[[", "").replace("]]", "").replace("**", "") }
+    }
+    n.path.clone()
+}
+@derive(Copy, std.Json)
+pub struct Edge {
+    pub source: u64
+    pub target: u64
+}
+@derive(std.Json)
+pub struct Graph {
+    pub paths: Vec<str>
+    pub edges: Vec<Edge>
+}
+priv fn index_paths(notes: Vec<Note>) -> Map<str, u64> {
+    let ids = Map.new<str, u64>()
+    for i in 0..notes.len() {
+        let leaf = std.text.lower(name(notes[i].path))
+        if ids.contains(leaf) { ids.insert(leaf, notes.len()) } else { ids.insert(leaf, i) }
+    }
+    for i in 0..notes.len() {
+        let p = notes[i].path
+        ids.insert(std.text.lower(p[0..p.len() - 3].clone()), i)
+    }
+    ids
+}
+priv fn link_id(ids: Map<str, u64>, origin: str, target: str, missing: u64) -> u64 {
+    let path = std.text.lower(target)
+    let key = if path.ends_with(".md") { path[0..path.len() - 3].clone() } else { path }
+    let dir = std.text.lower(parent(origin))
+    if !dir.is_empty() {
+        if ids.get_cloned("$dir/$key") is .Some(i) { return i }
+    }
+    ids.get_cloned(key) ?? missing
+}
+@derive(std.Json)
+pub struct Relations {
+    pub outgoing: Vec<str>
+    pub backlinks: Vec<str>
+    pub missing: Vec<str>
+}
+priv fn relations(m: Model, i: u64) -> Relations {
+    let r = Relations { outgoing: [], backlinks: [], missing: [] }
+    if i >= m.notes.len() { return r }
+    let ids = index_paths(m.notes)
+    for j in 0..m.notes.len() {
+        let n = m.notes[j]
+        for link in n.links {
+            let k = link_id(ids, n.path, link, m.notes.len())
+            if i == j {
+                if k < m.notes.len() {
+                    let p = m.notes[k].path
+                    if !r.outgoing.contains(p) { r.outgoing.push(p.clone()) }
+                } else if !r.missing.contains(link) { r.missing.push(link.clone()) }
+            }
+            if k == i && j != i && !r.backlinks.contains(n.path) { r.backlinks.push(n.path.clone()) }
+        }
+    }
+    r
+}
+// Collect direct neighbors once, even when two notes link both ways or
+// mention each other repeatedly. Keep note indices until the final page.
+priv fn neighbors(notes: Vec<Note>, ids: Map<str, u64>, center: u64) -> Vec<u64> {
+    let linked: Vec<bool> = Vec.filled(notes.len(), false)
+    let result: Vec<u64> = []
+    for i in 0..notes.len() {
+        let n = notes[i]
+        for link in n.links {
+            let j = link_id(ids, n.path, link, notes.len())
+            if j == notes.len() || j == i { continue }
+            if i == center { linked[j] = true }
+            else if j == center { linked[i] = true; break }
+        }
+    }
+    for i in 0..notes.len() { if linked[i] { result.push(i) } }
+    result
+}
+priv fn graph_for(notes: Vec<Note>, ids: Map<str, u64>, nodes: Vec<u64>, distinct: bool = false) -> Graph {
+    let graph = Graph { paths: [], edges: [] }
+    let visible = Map.new<u64, u64>()
+    for i in nodes {
+        visible.insert(i, graph.paths.len())
+        graph.paths.push(notes[i].path.clone())
+    }
+    for from in 0..nodes.len() {
+        let n = notes[nodes[from]]
+        let seen: Vec<u64> = []
+        for link in n.links {
+            let j = link_id(ids, n.path, link, notes.len())
+            let to = visible.get_cloned(j) ?? continue
+            if from == to || (distinct && seen.contains(to)) { continue }
+            if distinct { seen.push(to) }
+            graph.edges.push(Edge { source: from, target: to })
+        }
+    }
+    graph
+}
+priv fn graph_data(m: Model, center: str, query: str) -> Graph {
+    let ids = index_paths(m.notes)
+    let nodes: Vec<u64> = []
+    if center.is_empty() {
+        for i in 0..m.notes.len() { nodes.push(i) }
+    } else {
+        let i = find_note(m.notes, center)
+        if i < m.notes.len() {
+            // Even a graph larger than the drawing limit needs its hub.
+            nodes.push(i)
+            for j in neighbors(m.notes, ids, i) { nodes.push(j) }
+        }
+    }
+    if query.is_empty() { return graph_for(m.notes, ids, nodes) }
+    let q = std.text.lower(query)
+    let matches: Vec<u64> = []
+    for i in nodes {
+        let n = m.notes[i]
+        if std.text.lower(n.path).contains(q) || std.text.lower(n.text).contains(q) { matches.push(i) }
+    }
+    graph_for(m.notes, ids, matches)
+}
+
+priv const LOCAL_PAGE_SIZE: u64 = 8
+@derive(std.Json)
+pub struct LocalGraphPage {
+    pub graph: Graph
+    pub pane: str = ""
+    pub total: u64 = 0
+    pub page: u64 = 0
+    pub pages: u64 = 0
+}
+// A website or table can take keyboard focus while the note stays visible.
+// The sidebar must never replace that reference when a node is clicked.
+priv fn local_graph_side(w: Workspace) -> str {
+    let p = active(w)
+    if w.split && (one(p.kind, "web base") || (p.kind == "graph" && p.target.is_empty())) {
+        let other = if w.active == "left" { "right" } else { "left" }
+        if get_pane(w, other).kind == "note" { return other }
+    }
+    w.active.clone()
+}
+priv fn local_graph_page(m: Model, requested: u64 = std.u64.MAX) -> LocalGraphPage {
+    let page = LocalGraphPage { graph: Graph { paths: [], edges: [] } }
+    let which = local_graph_side(m.space)
+    let pane = get_pane(m.space, which)
+    if pane.kind != "note" || pane.target.is_empty() { return page }
+    let center = find_note(m.notes, pane.target)
+    if center == m.notes.len() { return page }
+    let ids = index_paths(m.notes)
+    let linked = neighbors(m.notes, ids, center)
+    linked.sort_by_key { i => "${std.text.lower(name(m.notes[i].path))}\n${m.notes[i].path}" }
+    page.pane = which
+    page.total = linked.len()
+    page.pages = std.num.max(1, (page.total + LOCAL_PAGE_SIZE - 1) / LOCAL_PAGE_SIZE)
+    page.page = std.num.min(if requested == std.u64.MAX { pane.page } else { requested }, page.pages - 1)
+    let start = page.page * LOCAL_PAGE_SIZE
+    let nodes: Vec<u64> = [center]
+    for j in start..std.num.min(start + LOCAL_PAGE_SIZE, page.total) { nodes.push(linked[j]) }
+    // Repeated mentions need only one line per direction in the sidebar.
+    page.graph = graph_for(m.notes, ids, nodes, true)
+    page
+}
+priv fn local_graph_command(mut m: Model, a: Vec<str>) -> Reply {
+    let change = a[1] == "page"
+    let requested = std.u64.MAX
+    if change {
+        requested = std.num.parse_u64(arg(a, 3)) ?? return no("Specify a zero-based graph page.")
+        if requested > 100000 || a.len() != 4 { return no("Invalid graph page.") }
+    }
+    let view = local_graph_page(m, requested)
+    if change {
+        if view.graph.paths.is_empty() { return no("Focus a note before choosing a graph page.") }
+        if requested >= view.pages { return no("Graph page out of range.") }
+        if view.pane == "left" { m.space.left.page = requested } else { m.space.right.page = requested }
+        let dest = dock_side(m.space, "local-graph")
+        activate_tab(mut m.space, "local-graph", dest, std.u64.MAX)
+    }
+    yes("Local graph", std.json.encode(view))
+}

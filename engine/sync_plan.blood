@@ -1,0 +1,163 @@
+namespace hematite
+
+// What one sync run has to do, decided from three listings. No files, clock or
+// network here: the Mac and the iPhone carry out the same steps.
+//   base    versions both sides agreed on last time
+//   local   versions on this device now
+//   remote  versions on the server now, tombstones included
+// A version is the MD5 of a note's bytes, so equal versions are equal notes.
+@derive(std.Json)
+pub struct NoteVersion {
+    pub path: str
+    pub version: str
+    pub deleted: bool = false
+}
+@derive(std.Json)
+pub struct SyncInput {
+    pub base: Vec<NoteVersion> = []
+    pub local: Vec<NoteVersion> = []
+    pub remote: Vec<NoteVersion> = []
+    pub device: str = ""
+}
+// op      pull, push, conflict, erase (here), retire (on the server), blocked
+// expect  version the server must still hold. Empty means the note must not exist.
+// remote  version to fetch
+// local   version this device must still hold before its file is touched
+// copy    where a colliding local edit is kept
+@derive(std.Json)
+pub struct SyncStep {
+    pub op: str
+    pub path: str
+    pub expect: str = ""
+    pub remote: str = ""
+    pub local: str = ""
+    pub copy: str = ""
+    pub message: str = ""
+}
+@derive(std.Json)
+pub struct SyncPlan {
+    pub steps: Vec<SyncStep>
+    pub base: Vec<NoteVersion>
+    pub risky: bool = false
+}
+priv fn versions(list: Vec<NoteVersion>) -> Map<str, str> {
+    let all = Map.new<str, str>()
+    for n in list { if !n.deleted { all.insert(n.path.clone(), n.version.clone()) } }
+    all
+}
+// Named after the losing text, so repeating an interrupted run reuses the copy.
+priv fn conflict_path(path: str, device: str, version: str) -> str {
+    let who = device.clone()
+    // Characters that break a path or a wiki link.
+    for bad in ["/", "\\", ":", "#", "^", "[", "]", "|", "\n", "\r", "\t", "\0"] { who = who.replace(bad, " ") }
+    who = who.trim()
+    let stem = path[0..path.len() - 3].clone()
+    let short = version[0..std.num.min(8, version.len())].clone()
+    "$stem (conflict ${if who.is_empty() { "copy" } else { who }} $short).md"
+}
+priv fn sync_plan(input: SyncInput) -> SyncPlan {
+    let base = versions(input.base)
+    let local = versions(input.local)
+    let remote = versions(input.remote)
+    let graves = Map.new<str, str>()
+    let paths = Map.new<str, bool>()
+    // Two names that differ only by case are one file on a Mac.
+    let owners = Map.new<str, str>()
+    for n in input.local { paths.insert(n.path.clone(), true); owners.insert(std.text.lower(n.path), n.path.clone()) }
+    for n in input.base { paths.insert(n.path.clone(), true) }
+    for n in input.remote {
+        paths.insert(n.path.clone(), true)
+        if n.deleted { graves.insert(n.path.clone(), n.version.clone()) }
+    }
+    let order: Vec<str> = []
+    for (path, _) in paths.entries() { order.push(path.clone()) }
+    order.sort()
+    let plan = SyncPlan { steps: [], base: [] }
+    let erased: u64 = 0
+    for path in order {
+        let b = base.get_cloned(path) ?? ""
+        let l = local.get_cloned(path) ?? ""
+        let r = remote.get_cloned(path) ?? ""
+        let grave = graves.get_cloned(path) ?? ""
+        if l == r {
+            if !l.is_empty() { plan.base.push(NoteVersion { path: path.clone(), version: l }) }
+            continue
+        }
+        // Until the step succeeds, the last agreement stands.
+        if !b.is_empty() { plan.base.push(NoteVersion { path: path.clone(), version: b.clone() }) }
+        let s = SyncStep { op: "", path: path.clone(), expect: if r.is_empty() { grave.clone() } else { r.clone() }, remote: r.clone(), local: l.clone() }
+        if !valid_path(path) || !path.ends_with(".md") {
+            s.op = "blocked"
+            s.message = "This name cannot be stored on every device. Rename the note."
+        } else if r.is_empty() && grave.is_empty() {
+            // Never on the server, or the server lost it. Absence alone is no deletion.
+            s.op = "push"
+        } else if l == b {
+            s.op = if r.is_empty() { "erase" } else { "pull" }
+        } else if r == b || r.is_empty() {
+            // Deleting here wins only over a version this device has seen.
+            s.op = if l.is_empty() { "retire" } else { "push" }
+        } else if l.is_empty() {
+            s.op = "pull"
+        } else {
+            s.op = "conflict"
+            s.copy = conflict_path(path, input.device, l)
+        }
+        if s.op == "pull" && l.is_empty() {
+            let key = std.text.lower(path)
+            let owner = owners.get_cloned(key) ?? path.clone()
+            if owner != path {
+                s.op = "blocked"
+                s.message = "Same name as $owner except for letter case. Rename one of them."
+            }
+            owners.insert(key, path.clone())
+        }
+        if s.op == "retire" || s.op == "erase" { erased += 1 }
+        plan.steps.push(s)
+    }
+    // An unmounted or emptied folder must not look like a wish to delete everything.
+    plan.risky = erased > 4 && erased * 2 > base.len()
+    if local.is_empty() && !base.is_empty() && erased > 0 { plan.risky = true }
+    plan
+}
+
+priv fn lone(v: str, deleted: bool = false) -> Vec<NoteVersion> {
+    if v.is_empty() { [] } else { [NoteVersion { path: "A.md", version: v.clone(), deleted }] }
+}
+priv fn trial(b: str, l: str, r: str, grave: bool = false) -> SyncPlan {
+    sync_plan(SyncInput { base: lone(b), local: lone(l), remote: lone(r, grave), device: "iPhone" })
+}
+priv fn verdict(p: SyncPlan) -> str { if p.steps.is_empty() { "" } else { p.steps[0].op.clone() } }
+test "every combination of edits keeps both texts" {
+    let v1 = "11111111aa"
+    let v2 = "22222222bb"
+    let v3 = "33333333cc"
+    assert verdict(trial(v1, v1, v1)) == ""
+    assert verdict(trial("", v1, v1)) == "" && trial("", v1, v1).base.len() == 1
+    assert verdict(trial(v1, v1, v2)) == "pull"
+    assert verdict(trial(v1, v2, v1)) == "push" && trial(v1, v2, v1).steps[0].expect == v1
+    assert verdict(trial("", v1, "")) == "push" && trial("", v1, "").steps[0].expect == ""
+    assert verdict(trial("", "", v1)) == "pull"
+    assert verdict(trial("", v1, v2)) == "conflict"
+    let clash = trial(v1, v2, v3)
+    assert verdict(clash) == "conflict" && clash.steps[0].copy == "A (conflict iPhone 22222222).md" && clash.base[0].version == v1
+    // Deletions. v3 is the tombstone's own version.
+    assert verdict(trial(v1, "", v1)) == "retire"
+    assert verdict(trial(v1, v1, v3, true)) == "erase"
+    assert verdict(trial(v1, "", v3, true)) == ""
+    assert verdict(trial(v1, "", v2)) == "pull"
+    assert verdict(trial(v1, v2, v3, true)) == "push" && trial(v1, v2, v3, true).steps[0].expect == v3
+    // An empty bucket restores itself from the devices.
+    assert verdict(trial(v1, v1, "")) == "push" && verdict(trial(v1, "", "")) == ""
+}
+test "an emptied folder and hostile names stop the run" {
+    let known: Vec<NoteVersion> = []
+    for i in 0..3 { known.push(NoteVersion { path: "N$i.md", version: "v$i" }) }
+    assert sync_plan(SyncInput { base: known.clone(), local: [], remote: known }).risky
+    let names = ["../Out.md", ".git/A.md", "a//b.md", "A.txt", "case.md"]
+    let remote: Vec<NoteVersion> = []
+    for n in names { remote.push(NoteVersion { path: n.clone(), version: "v" }) }
+    let p = sync_plan(SyncInput { local: [NoteVersion { path: "Case.md", version: "x" }], remote })
+    for s in p.steps { assert s.op == (if s.path == "Case.md" { "push" } else { "blocked" }) }
+    assert p.steps.len() == 6
+}

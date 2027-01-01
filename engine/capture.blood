@@ -1,0 +1,79 @@
+namespace hematite
+
+// A WKWebView paints into a remote layer. Ask WebKit for the actual pixels
+// before asking AppKit to capture the view tree. No screen-recording permission.
+@derive(Copy)
+@repr(C, nopad)
+pub struct SnapshotABI { priv tag: u8 }
+
+@c_fn("hematite_snapshot")
+pub fn snapshot_done(block: u64, image: u64, error: u64) needs { Mac } {
+    let buf: Vec<u8> = Vec.filled(8, 0)
+    Mac.copy(block + 32, mut buf)
+    let target = std.bytes.load_u64_le(buf, 0)
+    let result = if error == 0 && image != 0 { image } else { msg(cls("NSNull"), "null") }
+    set(target, "addObject:", result)
+    let _ = msg(target, "autorelease")
+}
+
+@c_fn("hematite_found")
+pub fn found_done(block: u64, result: u64) needs { Mac } { snapshot_done(block, result, 0) }
+
+// Only the in-app web pane uses this bridge. The captured array owns the
+// descriptor until WebKit invokes the completion block, even on a timeout.
+priv fn web_result(web: u64, kind: str, query: str = "") -> u64 needs { Mac } {
+    // The arm64 Apple block layout has a two-word descriptor and a 32-byte
+    // literal header. The one captured pointer is retained until completion.
+    let isa = Mac.symbol(std.u64.MAX - 1, std.ffi.cstr_static("_NSConcreteStackBlock").as_ptr())
+    if isa == 0 { return 0 }
+    let desc = msg(cls("NSMutableData"), "dataWithLength:", 16)
+    let target = msg(cls("NSMutableArray"), "arrayWithObject:", desc)
+    let descriptor = std.bytes.Bytes.new()
+    descriptor.push_u64_le(0)
+    descriptor.push_u64_le(40)
+    let _ = Mac.put(msg(desc, "mutableBytes"), descriptor.view_of())
+    let literal = std.bytes.Bytes.new()
+    literal.push_u64_le(isa)
+    literal.push_u64_le(0)
+    literal.push_u64_le(if kind == "find" { Mac.match_result().raw() } else { Mac.completion().raw() })
+    literal.push_u64_le(msg(desc, "bytes"))
+    literal.push_u64_le(target)
+    let storage = msg(cls("NSMutableData"), "dataWithLength:", 40)
+    let block = Mac.put(msg(storage, "mutableBytes"), literal.view_of())
+    let _ = msg(target, "retain")
+    if kind == "find" { let _ = msg(web, "findString:withConfiguration:completionHandler:", ns(query), 0, block) }
+    else if kind == "pdf" { let _ = msg(web, "createPDFWithConfiguration:completionHandler:", 0, block) }
+    else { let _ = msg(web, "takeSnapshotWithConfiguration:completionHandler:", 0, block) }
+    let loop_ref = msg(cls("NSRunLoop"), "currentRunLoop")
+    for _ in 0..250 {
+        if msg(target, "count") == 2 { break }
+        set(loop_ref, "runUntilDate:", msg(cls("NSDate"), "dateWithTimeIntervalSinceNow:", 0, 0, 0, 0, 0.01))
+    }
+    if msg(target, "count") != 2 { return 0 }
+    let result = msg(target, "lastObject")
+    if result == msg(cls("NSNull"), "null") { 0 } else { result }
+}
+priv fn web_image(web: u64) -> u64 needs { Mac } {
+    let frame = components(web, "frame")
+    if frame.len() != 4 { return 0 }
+    let image = web_result(web, "snapshot")
+    if image == 0 { return 0 }
+    let target = make("NSImageView", frame[0], frame[1], frame[2], frame[3])
+    set(target, "setImageScaling:", 1)
+    set(target, "setImage:", image)
+    target
+}
+priv fn capture_window(d: Shell, file: str) -> bool needs { Mac } {
+    let images: Vec<u64> = []
+    let good = for s in d.sites {
+        if s.browser != 0 {
+            let v = web_image(s.browser)
+            if v == 0 { break false }
+            let _ = msg(d.root, "addSubview:positioned:relativeTo:", v, 1, s.browser)
+            images.push(v)
+        }
+    } else { true }
+    let ok = good && snap(d.root, file, d.geometry.width, d.geometry.height)
+    for v in images { remove(v); release(v) }
+    ok
+}

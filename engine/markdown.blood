@@ -1,0 +1,42 @@
+namespace hematite
+
+// Code examples should stay literal during both indexing and link repair.
+// Delimiter lengths matter for embedded Markdown examples.
+priv fn marker_end(s: str, i: u64) -> u64 {
+    let end = i
+    while end < s.len() && s.byte(end) == s.byte(i) { end += 1 }
+    end
+}
+priv fn next_fence(line: str, current: str) -> str {
+    let s = line.trim()
+    if s.starts_with("```") || s.starts_with("~~~") {
+        let n = marker_end(s, 0)
+        if current.is_empty() { return s[0..n].clone() }
+        if s.starts_with(current) && n == s.len() { return "" }
+    }
+    current.clone()
+}
+priv fn escaped_at(line: str, at: u64) -> bool {
+    let i = at
+    while i > 0 && line.byte(i - 1) == 92 { i -= 1 }
+    (at - i) % 2 == 1
+}
+priv fn next_wiki(line: str, start: u64) -> u64 {
+    let i = start
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == 91 && i + 1 < line.len() && line.byte(i + 1) == 91 && !escaped_at(line, i) { return i }
+        if c != 96 || escaped_at(line, i) { i += 1; continue }
+        let end = marker_end(line, i)
+        let ticks = end - i
+        i = end
+        while i < line.len() {
+            if line.byte(i) != 96 { i += 1; continue }
+            let last = marker_end(line, i)
+            let matched = last - i == ticks
+            i = last
+            if matched { break }
+        }
+    }
+    line.len()
+}

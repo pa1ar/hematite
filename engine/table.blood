@@ -1,0 +1,101 @@
+namespace hematite
+
+priv fn collect_bases(root: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("$root/$prefix") ?? return
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        let path = "$prefix${entry.name}"
+        let stat = std.sys.Fs.lstat("$root/$path") ?? continue
+        if stat.kind is .Dir { collect_bases(root, "$path/", mut out) }
+        else if stat.kind is .File && path.ends_with(".base") { out.push(path.clone()) }
+    }
+}
+priv fn base_paths(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    collect_bases(root, "", mut out)
+    out.sort()
+    out
+}
+priv fn draw_data(mut d: Shell, m: Model, p: Pane, t: Theme, area: u64, width: f64, h: f64, which: str) needs { Mac, std.sys.Fs } {
+    if p.kind == "graph" { draw_graph(mut d, m, p, t, area, width, h, which); return }
+    let table = table_for(m, p)
+    let size = p.zoom.to_f64() / 100.0
+    let row = std.num.max(27.0, 38.0 * size)
+    let inset: f64 = if width >= 600.0 { 26.0 } else { 14.0 }
+    let w = width - 2.0 * inset
+    let top = h - 58.0
+    let available = if p.target.is_empty() { w - 101.0 } else { w - 168.0 }
+    let title = hit(mut d, area, inset, top - 1.0, available, 35.0, "Table views", ["panel", "views", "", which.clone()])
+    caption(title, if table.views.len() > 1 { "${table.title}  ⌄" } else { table.title.clone() }, t.heading, 21.0, true)
+    if !p.target.is_empty() {
+        let _ = icon(mut d, area, t, width - inset - 131.0, top, "chevron.left.forwardslash.chevron.right", "Edit Base YAML", ["panel", "base-source", "", which.clone()])
+        let _ = icon(mut d, area, t, width - inset - 164.0, top, "doc.text", "Choose context note", ["panel", "context", "", which.clone()], !p.context.is_empty())
+    }
+    let _ = icon(mut d, area, t, width - inset - 98.0, top, "folder", "Open Base", ["panel", "bases", "", which.clone()])
+    let _ = icon(mut d, area, t, width - inset - 63.0, top, "plus", "New Base", ["form", "base new", "", which.clone()])
+    let _ = icon(mut d, area, t, width - inset - 30.0, top, "line.3.horizontal.decrease.circle", "Filter table", ["form", "base filter", p.query.clone(), which.clone()], !p.query.is_empty())
+    let summary = if p.query.is_empty() { "${table.paths.len()} notes" } else { "${table.paths.len()} results     ${p.query}" }
+    if !p.context.is_empty() { summary.push("     ${name(p.context)}") }
+    let _ = label(area, summary, inset, top - 26.0, w - 42.0, 13.0, t.muted)
+    if !p.query.is_empty() {
+        let _ = icon(mut d, area, t, width - inset - 30.0, top - 32.0, "xmark.circle", "Clear filter", ["in", which.clone(), "base", "filter"])
+    }
+    if !table.error.is_empty() { let _ = label(area, table.error, inset, top - 76.0, w, 14.0, t.accent); return }
+    let n = table.columns.len()
+    if n == 0 { return }
+    let count = table.rows.len()
+    let page = if p.page * 80 >= count { 0 } else { p.page }
+    let start = page * 80
+    let end = std.num.min(start + 80, count)
+    let foot: f64 = if count > 80 { 52.0 } else { 20.0 }
+    let height = top - foot - 44.0
+    let col = std.num.max(125.0 * size, (w - 60.0 * size) / n.to_f64())
+    let wide = 60.0 * size
+    let length = std.num.max(height, row * (end - start + 1).to_f64() + 16.0)
+    let full = std.num.max(w, n.to_f64() * col + wide)
+    let s = scroll(area, inset, foot, w, height)
+    set(s, "setHasHorizontalScroller:", 1)
+    let grid = make("NSView", 0.0, 0.0, full, length)
+    set(s, "setDocumentView:", grid)
+    release(grid)
+    real(grid, "scrollPoint:", 0.0, length - height)
+    let y = length - row
+    let _ = rect(grid, 0.0, y, full, row, t.side)
+    let x = 0.0
+    for j in 0..n {
+        let width_col = col + if j == 0 { wide } else { 0.0 }
+        let key = table.columns[j]
+        let hot = p.sort == key
+        let arrow = if !hot { "" } else if p.descending { "  ↓" } else { "  ↑" }
+        let name_col = if key == "file.name" { "Name" } else if key == "file.folder" { "Folder" } else { key.clone() }
+        let v = hit(mut d, grid, x, y, width_col, row, "Sort by $key", ["in", which.clone(), "base", "sort", key.clone(), if hot && !p.descending { "desc" } else { "asc" }])
+        caption(v, "   $name_col$arrow", if hot { t.accent } else { t.muted }, 12.0, true)
+        x += width_col
+    }
+    for i in start..end {
+        y -= row
+        x = 0.0
+        let path = table.paths[i]
+        let _ = rect(grid, 0.0, y, full, 1.0, t.rule)
+        for j in 0..n {
+            let width_col = col + if j == 0 { wide } else { 0.0 }
+            let value = table.rows[i][j]
+            let id = table.ids[j]
+            let key = base_id(id)
+            let prop = !id.starts_with("file.") && !id.starts_with("formula.")
+            let args: Vec<str> = if prop { ["form", "property set", key.clone(), value.clone(), path.clone()] } else { ["open", path.clone(), which.clone()] }
+            let text = if value.is_empty() { if prop { "Add value" } else { "" } } else { value.clone() }
+            let title = if prop { "Edit $key of $path" } else { path }
+            let v = hit(mut d, grid, x, y + 1.0, width_col - 1.0, row - 2.0, title, args)
+            caption(v, "   $text", if value.is_empty() { t.muted } else if id == "file.name" { t.accent } else { t.ink }, std.num.max(11.0, 13.0 * size), id == "file.name")
+            if j != 0 { let _ = rect(grid, x, y, 1.0, row, t.rule) }
+            x += width_col
+        }
+    }
+    if count == 0 { let _ = label(grid, "No notes match this filter.", 12.0, y - 52.0, full - 20.0, 14.0, t.muted) }
+    if count > 80 {
+        let _ = label(area, "${start + 1}–$end of $count", inset, 18.0, w - 80.0, 13.0, t.muted)
+        if page > 0 { let _ = icon(mut d, area, t, width - inset - 65.0, 14.0, "chevron.left", "Previous page", ["in", which.clone(), "base", "page", "${page - 1}"]) }
+        if end < count { let _ = icon(mut d, area, t, width - inset - 30.0, 14.0, "chevron.right", "Next page", ["in", which.clone(), "base", "page", "${page + 1}"]) }
+    }
+}

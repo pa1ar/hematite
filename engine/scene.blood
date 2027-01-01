@@ -1,0 +1,139 @@
+namespace hematite
+
+priv fn ribbon(mut d: Shell, m: Model, t: Theme) needs { Mac } {
+    let g = d.geometry
+    let r = rect(d.stage, 0.0, g.bottom, 47.0, g.height - g.bottom, t.side)
+    let top = g.height - g.bottom - 40.0
+    let _ = icon(mut d, r, t, 8.0, top, "sidebar.left", "Toggle left sidebar", ["dock", "toggle", "left"])
+    let _ = icon(mut d, r, t, 8.0, top - 48.0, "square.and.pencil", "New note", ["form", "new"])
+    let _ = icon(mut d, r, t, 8.0, top - 86.0, "magnifyingglass", "Quick switcher", ["panel", "quick"])
+    let _ = icon(mut d, r, t, 8.0, top - 124.0, "command", "Command palette", ["panel", "palette"])
+    let _ = icon(mut d, r, t, 8.0, top - 162.0, "calendar", "Daily note", ["daily"])
+    let _ = icon(mut d, r, t, 8.0, top - 200.0, "network", "Graph", ["graph"], active(m.space).kind == "graph")
+    let _ = icon(mut d, r, t, 8.0, top - 238.0, "tablecells", "Bases", ["base", "open"], active(m.space).kind == "base")
+    let _ = icon(mut d, r, t, 8.0, top - 276.0, "globe", "Open web page", ["form", "web"])
+    let _ = icon(mut d, r, t, 8.0, 130.0, "rectangle.split.2x1", "Split editor", ["split"], m.space.split)
+    let _ = icon(mut d, r, t, 8.0, 92.0, "sidebar.right", "Toggle right sidebar", ["dock", "toggle", "right"])
+    let _ = icon(mut d, r, t, 8.0, 54.0, "folder", "Open vault", ["form", "vault"])
+    let _ = icon(mut d, r, t, 8.0, 16.0, "gearshape", "Settings", ["panel", "settings"])
+}
+priv fn pane_header(mut d: Shell, m: Model, t: Theme, i: u64, x: f64, width: f64) needs { Mac } {
+    let g = d.geometry
+    let which = side_at(i)
+    let p = get_pane(m.space, which)
+    let bar = rect(d.stage, x, g.height - 48.0, width, 48.0, t.paper)
+    let hot = m.space.active == which
+    if hot && m.space.split { let _ = rect(bar, 0.0, 0.0, width, 2.0, t.accent) }
+    let right = width - 10.0
+    if m.space.split {
+        right -= 30.0
+        let _ = icon(mut d, bar, t, right, 9.0, "xmark", "Close $which pane", ["close", which.clone()])
+    }
+    if p.kind == "web" {
+        for j in 0..3 {
+            let code = arg(["back", "forward", "reload"], j)
+            let glyph = arg(["chevron.left", "chevron.right", "arrow.clockwise"], j)
+            let _ = icon(mut d, bar, t, 6.0 + j.to_f64() * 30.0, 9.0, glyph, "Web $code", ["web", code, which.clone()])
+        }
+        let _ = rect(bar, 102.0, 9.0, right - 106.0, 30.0, t.side)
+        let input = field(bar, "Web address", p.target, 108.0, 8.0, right - 122.0, t)
+        d.sites[i].address = input
+        return
+    }
+    if p.kind == "note" {
+        for j in 0..3 {
+            let choice = arg(["source", "live", "reading"], j)
+            let title = arg(["Source mode", "Live preview", "Reading view"], j)
+            let glyph = arg(["chevron.left.forwardslash.chevron.right", "pencil.line", "book"], j)
+            let _ = icon(mut d, bar, t, right - 90.0 + j.to_f64() * 30.0, 9.0, glyph, title, ["mode", choice.clone(), which.clone()], p.mode == choice)
+        }
+        right -= 94.0
+    }
+    let title = if p.kind == "graph" { "Graph" } else if p.kind == "base" && p.target.is_empty() { "All notes" } else if p.target.is_empty() { "Choose a note" } else { p.target.replace("/", "  /  ").replace(".md", "") }
+    let v = hit(mut d, bar, 12.0, 8.0, right - 20.0, 32.0, title, ["focus", which])
+    caption(v, "  $title", if hot { t.ink.clone() } else { t.muted.clone() }, 13.0, true)
+}
+priv fn pane_draw(mut d: Shell, m: Model, t: Theme, i: u64) needs { Mac, std.sys.Fs } {
+    let g = d.geometry
+    if i == 1 && !m.space.split {
+        hide(d.sites[i].scroll, true)
+        free_web(mut d.sites[i])
+        d.sites[i].loaded = ""
+        return
+    }
+    let which = side_at(i)
+    let p = get_pane(m.space, which)
+    let x = if i == 0 { g.start } else { g.middle + 1.0 }
+    let width = if i == 0 { g.middle - x } else { g.end - x }
+    let h = g.height - g.bottom - 49.0
+    let _ = rect(d.stage, x, g.bottom, width, h, t.paper)
+    pane_header(mut d, m, t, i, x, width)
+    if p.kind != "web" { free_web(mut d.sites[i]) }
+    if p.kind != "note" { hide(d.sites[i].scroll, true); d.sites[i].loaded = "" }
+    match p.kind {
+        "note" => {
+            place_editor(mut d.sites[i], m, p, t, x, g.bottom, width, h)
+            if d.sites[i].loaded.is_empty() {
+                let _ = label(d.stage, "Choose a note or create one", x + 24.0, g.height - 140.0, width - 48.0, 17.0, t.ink, true)
+                let _ = action(mut d, d.stage, t, x + 24.0, g.height - 184.0, 104.0, "New note", ["form", "new"], true)
+            }
+        }
+        "web" => { place_web(mut d.sites[i], d.root, p, x, g.bottom, width, h) }
+        "graph" | "base" => {
+            let area = view(d.stage, "NSView", x, g.bottom, width, h)
+            draw_data(mut d, m, p, t, area, width, h, which)
+        }
+        _ => {}
+    }
+}
+priv fn draw(mut d: Shell, m: Model) needs { Mac, std.sys.Fs } {
+    if d.conflict != 0 { d.render = false; return }
+    let t = styled(m.prefs, m.css)
+    if d.pop.kind == "css" {
+        let preview = styled(m.prefs, d.pop.text)
+        if preview.error.is_empty() { t = preview }
+    }
+    let g = measure(d, m)
+    d.geometry = g
+    d.render = false
+    d.refreshPending = false
+    d.revision = new_id()
+    set(d.win, "setAppearance:", msg(cls("NSAppearance"), "appearanceNamed:", ns(if t.light { "NSAppearanceNameAqua" } else { "NSAppearanceNameDarkAqua" })))
+    let title = "Hematite   /   ${name(m.space.vault)}"
+    set(d.win, "setTitle:", ns(title))
+    d.buttons.clear()
+    d.controls.clear()
+    d.search = 0
+    remove(d.stage)
+    d.stage = make("NSView", 0.0, 0.0, g.width, g.height)
+    let _ = msg(d.root, "addSubview:positioned:relativeTo:", d.stage, std.u64.MAX, 0)
+    release(d.stage)
+    bg(d.stage, hex(t.rule))
+    ribbon(mut d, m, t)
+    if g.left > 0.0 { draw_dock(mut d, m, t, "left", 48.0, g.left - 1.0) }
+    if g.right > 0.0 { draw_dock(mut d, m, t, "right", g.end + 1.0, g.right - 1.0) }
+    pane_draw(mut d, m, t, 0)
+    pane_draw(mut d, m, t, 1)
+    d.status = 0
+    d.footer = 0
+    if g.bottom > 0.0 {
+        let bar = rect(d.stage, 0.0, 0.0, g.width, g.bottom - 1.0, t.side)
+        let _ = label(bar, name(m.space.vault), 14.0, 3.0, 190.0, 12.0, t.ink, true)
+        d.status = label(bar, d.tip, 220.0, 3.0, g.width - 542.0, 12.0, t.muted)
+        let p = active(m.space)
+        let i = find_note(m.notes, p.target)
+        let stats = if p.kind == "note" && i < m.notes.len() { "${m.notes.len()} notes      ${m.notes[i].words} words      ${p.zoom}%" } else { "${m.notes.len()} notes      ${p.zoom}%" }
+        d.footer = label(bar, stats, g.width - 308.0, 3.0, 290.0, 12.0, t.muted)
+        set(d.footer, "setAlignment:", 2)
+    }
+    d.menuCount = d.buttons.len()
+    if !d.pop.kind.is_empty() { popup_draw(mut d, m, t) }
+    else if !d.focus.is_empty() {
+        let i = side_idx(m.space.active)
+        let v = if d.focus == "search" { d.search } else if d.focus == "address" { d.sites[i].address } else if !d.sites[i].loaded.is_empty() { d.sites[i].editor } else { d.sites[i].browser }
+        if v != 0 { set(d.win, "makeFirstResponder:", v) }
+    }
+    d.focus = ""
+    if !m.warning.is_empty() { info(mut d, m.warning) }
+    let _ = msg(d.win, "displayIfNeeded")
+}

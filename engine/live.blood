@@ -1,0 +1,281 @@
+namespace hematite
+
+priv fn sync_editor(mut m: Model, mut d: Shell, i: u64) -> Reply needs { Mac, std.sys.Fs } {
+    let path = d.sites[i].loaded.clone()
+    if path.is_empty() || d.sites[i].mode == "reading" { return yes("") }
+    let edit = d.sites[i].editor
+    if msg(edit, "hasMarkedText") != 0 { return no("Finish composing the text first.") }
+    let now = string(msg(edit, "string"))
+    let (cursor, _) = selection(edit)
+    let moved = d.sites[i].cursor != cursor
+    let changed = d.sites[i].body != now
+    if changed {
+        let r = write_note(mut m, path, now, d.sites[i].body)
+        if !r.ok { info(mut d, r.message); conflict_bar(mut d, m, i, r.message); return r }
+        d.sites[i].body = now.clone()
+        info(mut d, "Saved")
+        // Persist on input. Coalesce the expensive dock and graph rebuilds
+        // until the first idle turn. Mirror a second view of this note now.
+        d.refreshPending = true
+        let j = 1 - i
+        let other = d.sites[j].editor
+        if d.sites[j].loaded == path && string(msg(other, "string")) == d.sites[j].body {
+            let (at, count) = selection(other)
+            let first = std.num.min(at, units(now))
+            set(other, "setString:", ns(now))
+            let _ = msg(msg(other, "undoManager"), "removeAllActions")
+            choose_range(other, first, std.num.min(count, units(now) - first))
+            d.sites[j].body = now.clone()
+            decorate(other, now, get_pane(m.space, side_at(j)), styled(m.prefs, m.css))
+        }
+    }
+    if moved || changed {
+        d.sites[i].cursor = cursor
+        if now.len() < 24576 && d.sites[i].mode == "live" {
+            let p = get_pane(m.space, side_at(i))
+            decorate(edit, now, p, styled(m.prefs, m.css))
+        }
+    }
+    yes("")
+}
+priv fn flush(mut m: Model, mut d: Shell) -> Reply needs { Mac, std.sys.Fs } {
+    if d.conflict != 0 { return no("An editor has a conflict. Inspect draft, then use resolve copy or resolve reload.") }
+    for i in 0..2 {
+        let saved = sync_editor(mut m, mut d, i)
+        if !saved.ok { return saved }
+    }
+    yes("Saved")
+}
+priv fn current_url(web: u64) -> str needs { Mac } {
+    string(msg(msg(web, "URL"), "absoluteString"))
+}
+priv fn web_control(d: Shell, m: Model, args: Vec<str>) -> Reply needs { Mac } {
+    let cmd = arg(args, 1)
+    let which = arg(args, if cmd == "click" { 4 } else if one(cmd, "find type key") { 3 } else { 2 }, m.space.active)
+    let web = d.sites[side_idx(which)].browser
+    if !side(which) || web == 0 { return no("Choose a visible web pane.") }
+    let verb = arg(args, 1)
+    if one(verb, "click type key viewport") { return web_input(d, web, args) }
+    if verb == "wait" {
+        if !wait_page(web, arg(args, 3)) { return no("Timed out waiting for the page. Current URL: ${current_url(web)}") }
+    }
+    if verb == "find" {
+        let q = arg(args, 2)
+        if q.is_empty() { return no("Specify text to find.") }
+        let found = web_result(web, "find", q)
+        if found == 0 { return no("Cannot search the current page.") }
+        if msg(found, "matchFound") == 0 { return no("No match.") }
+        return yes("Found $q", "true")
+    }
+    if verb == "read" || verb == "links" { return read_web(web, verb) }
+    if verb == "status" || verb == "wait" {
+        let title = std.json.encode(string(msg(web, "title")))
+        let url = std.json.encode(current_url(web))
+        let loading = msg(web, "isLoading") != 0
+        let back = msg(web, "canGoBack") != 0
+        let forward = msg(web, "canGoForward") != 0
+        return yes("Web page", "{\"url\":$url,\"title\":$title,\"loading\":$loading,\"back\":$back,\"forward\":$forward}")
+    }
+    if verb == "back" && msg(web, "canGoBack") == 0 { return no("No previous page.") }
+    if verb == "forward" && msg(web, "canGoForward") == 0 { return no("No next page.") }
+    let _ = msg(web, if verb == "back" { "goBack" } else if verb == "forward" { "goForward" } else { "reload" })
+    yes("Web $verb")
+}
+priv fn monitor_pages(mut d: Shell, mut m: Model) needs { Mac, std.sys.Fs } {
+    for i in 0..2 {
+        let web = d.sites[i].browser
+        if web == 0 || msg(web, "isLoading") != 0 { continue }
+        let url = current_url(web)
+        if !valid_url(url) || url == d.sites[i].lastUrl { continue }
+        let before = m.space.clone()
+        if i == 0 { m.space.left.target = url.clone() } else { m.space.right.target = url.clone() }
+        let saved = persist(mut m)
+        if !saved.ok { m.space = before; info(mut d, saved.message); continue }
+        d.sites[i].lastUrl = url.clone()
+        d.sites[i].url = url.clone()
+        if msg(d.sites[i].address, "currentEditor") == 0 { set(d.sites[i].address, "setStringValue:", ns(url)) }
+    }
+}
+priv fn responder(app: u64, action: str) -> bool needs { Mac } {
+    provide { std.mem.Arena } {
+        let sel = Mac.sel((std.ffi.CStr.from_str(action) ?? return false).as_ptr())
+        msg(app, "sendAction:to:from:", sel, 0, 0) != 0
+    }
+}
+priv fn text_control(mut d: Shell, mut m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs } {
+    let i = side_idx(m.space.active)
+    let e = d.sites[i].editor
+    if d.sites[i].loaded.is_empty() { return no("Focus an open note.") }
+    let op = a[0]
+    if d.sites[i].mode == "reading" && !one(op, "select select-all selection goto copy") { return no("Switch to live or source to edit.") }
+    set(d.win, "makeFirstResponder:", e)
+    if op == "select-all" { set(e, "selectAll:", 0) }
+    else if op == "selection" {
+        let (at, count) = selection(e)
+        let raw = string(msg(msg(e, "string"), "substringWithRange:", at, count))
+        return yes("Selection", "{\"start\":$at,\"length\":$count,\"text\":${std.json.encode(raw)}}")
+    } else if op == "goto" {
+        let (at, count) = heading_range(string(msg(e, "string")), tail(a, 1))
+        if count == 0 { return no("Heading not found.") }
+        choose_range(e, at, count)
+    } else if op == "select" {
+        let n = msg(msg(e, "string"), "length")
+        let at = std.num.parse_u64(arg(a, 1)) ?? return no("Supply a UTF-16 offset.")
+        let count = std.num.parse_u64(arg(a, 2, "0")) ?? return no("Supply a UTF-16 length.")
+        if at > n || count > n - at { return no("Selection out of range.") }
+        let body = msg(e, "string")
+        for offset in [at, at + count] {
+            if offset > 0 && offset < n {
+                let code = msg(body, "characterAtIndex:", offset) & 65535
+                if code >= 56320 && code <= 57343 { return no("The selection splits a Unicode character.") }
+            }
+        }
+        choose_range(e, at, count)
+    } else if op == "insert" {
+        if a.len() < 2 { return no("Supply text.") }
+        set(e, "insertText:", ns(tail(a, 1)))
+    } else if op == "undo" || op == "redo" {
+        let manager = msg(e, "undoManager")
+        if msg(manager, if op == "undo" { "canUndo" } else { "canRedo" }) == 0 { return no("Nothing to $op.") }
+        let _ = msg(manager, op)
+    } else { set(e, "$op:", 0) }
+    if d.conflict == 0 {
+        let r = sync_editor(mut m, mut d, i)
+        if !r.ok { return r }
+    }
+    let (at, count) = selection(e)
+    yes("Selection", "{\"start\":$at,\"length\":$count}")
+}
+priv fn live_cmd(mut d: Shell, mut m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs, std.sys.Process } {
+    let op = arg(a, 0)
+    if op == "draft" || op == "resolve" { return recover(mut d, mut m, a) }
+    if d.conflict != 0 && !inspection(a) { return no("Inspect draft, then use resolve copy or resolve reload.") }
+    if d.refreshPending && one(op, "ui capture") { draw(mut d, m) }
+    if op == "window" { return window_size(mut d, a) }
+    if op == "ui" {
+        let actions = if d.conflict != 0 { d.controls.slice(d.controls.len() - 1, d.controls.len()) } else if d.pop.kind.is_empty() { d.controls.clone() } else { d.controls.slice(d.menuCount, d.controls.len()) }
+        let values: Vec<str> = if searchable(d.pop.kind) { [d.pop.query.clone()] } else if one(d.pop.kind, "css base-source result") { [d.pop.text.clone()] } else { d.pop.values.clone() }
+        let data = "{\"revision\":${std.json.encode(d.revision)},\"active\":${std.json.encode(m.space.active)},\"title\":${std.json.encode(d.pop.title)},\"fields\":${std.json.encode(d.pop.hints)},\"values\":${std.json.encode(values)},\"choices\":${std.json.encode(d.pop.choices)},\"selected\":${d.pop.selected},\"error\":${std.json.encode(d.pop.error)},\"window\":${msg(d.win, "windowNumber")},\"panel\":${std.json.encode(d.pop.kind)},\"controls\":${std.json.encode(actions)},\"status\":${std.json.encode(d.tip)}}"
+        return yes("Desktop controls", data)
+    }
+    if op == "capture" {
+        let file = arg(a, 1)
+        if !file.ends_with(".png") || !file.starts_with("/") { return no("Use an absolute .png path.") }
+        let _ = msg(d.win, "display")
+        if capture_window(d, file) { return yes(file) }
+        return no("Screenshot failed.")
+    }
+    if op == "quit" { d.running = false; return yes("Closed") }
+    if op == "launch" { set(d.win, "makeKeyAndOrderFront:", 0); set(d.app, "activateIgnoringOtherApps:", 1); return yes("Active") }
+    if op == "save" { return flush(mut m, mut d) }
+    if op == "address" {
+        let pane = arg(a, 1, m.space.active)
+        let v = d.sites[side_idx(pane)].address
+        if !side(pane) || v == 0 { return open_panel(mut d, m, ["form", "web"]) }
+        set(d.win, "makeFirstResponder:", v)
+        set(v, "selectText:", 0)
+        return yes("Address")
+    }
+    if op == "web" && web_action(arg(a, 1)) { return web_control(d, m, a) }
+    if op == "template" && arg(a, 1) == "insert" {
+        let r = render_template(m, arg(a, 2), active(m.space).target)
+        if !r.ok { return r }
+        let text = std.json.decode<str>(r.data) ?? return no("Invalid template.")
+        return text_control(mut d, mut m, ["insert", text])
+    }
+    if op == "plugin" && one(arg(a, 1), "run preview") { return live_plugin(mut d, mut m, a) }
+    if op == "scroll" {
+        let site = d.sites[side_idx(m.space.active)]
+        let view = if site.browser != 0 { site.browser } else if !site.loaded.is_empty() { site.editor } else { 0 }
+        if view == 0 { return no("Choose a note or web page.") }
+        let act = match arg(a, 1) {
+            "top" => "scrollToBeginningOfDocument:"
+            "bottom" => "scrollToEndOfDocument:"
+            "up" => "pageUp:"
+            "down" => "pageDown:"
+            _ => return no("Choose top, bottom, up or down.")
+        }
+        set(d.win, "makeFirstResponder:", view)
+        if !responder(d.app, act) { return no("Cannot scroll this view.") }
+        return yes("Scrolled")
+    }
+    if one(op, "goto select select-all selection copy cut paste undo redo insert") { return text_control(mut d, mut m, a) }
+    if one(op, "panel dismiss form submit pick input") { return popup_command(mut d, mut m, a) }
+    let before = m.serial
+    let vault = m.space.vault.clone()
+    let layout = std.json.encode(m.space)
+    let r = run(mut m, a)
+    if r.ok && vault != m.space.vault { reset_vault_views(mut d) }
+    if r.ok && (m.serial != before || layout != std.json.encode(m.space) || one(op, "set css theme focus open split workspace web git mode") || (op == "dock" && arg(a, 1) != "data")) {
+        d.render = true
+        if one(op, "open split focus workspace mode new daily close swap follow run") { d.focus = "pane" }
+        if op == "git" { d.gitStatus = r.message.clone() }
+        if !r.message.contains("\n") { info(mut d, r.message) }
+    }
+    if r.ok && op == "follow" {
+        let target = arg(a, 1).split("|")[0].split("#")
+        if target.len() > 1 && !target[1].is_empty() {
+            draw(mut d, m)
+            let jumped = text_control(mut d, mut m, ["goto", target[1].clone()])
+            if !jumped.ok { info(mut d, jumped.message) }
+        }
+    }
+    r
+}
+priv fn receive(mut d: Shell, mut m: Model) needs { Mac, std.sys.Fs, std.sys.Process } {
+    let dir = "${m.dir}/runtime"
+    let raw = read_file("$dir/request")
+    if raw.is_empty() { return }
+    let _ = atomic("$dir/request", "")
+    let req = std.json.decode<Request>(raw) ?? return
+    if req.session != d.token { return }
+    if req.foreground { set(d.win, "makeKeyAndOrderFront:", 0); set(d.app, "activateIgnoringOtherApps:", 1) }
+    let r = if arg(req.args, 0) == "batch" { desktop_batch(mut d, mut m, req) }
+        else { dispatch(mut d, mut m, req.args, req.vault) }
+    let _ = atomic("$dir/reply", "${req.token}\n${result(r)}")
+}
+
+priv fn dispatch(mut d: Shell, mut m: Model, a: Vec<str>, vault: str) -> Reply needs { Mac, std.sys.Fs, std.sys.Process } {
+    let r = flush(mut m, mut d)
+    if r.ok {
+        let refreshed = refresh_live(mut d, mut m)
+        if !refreshed.ok && !inspection(a) && !one(arg(a, 0), "quit dismiss") { r = refreshed }
+        if d.render { draw(mut d, m) }
+    } else if inspection(a) || (d.conflict != 0 && arg(a, 0) == "click") { r = yes("") }
+    if d.conflict != 0 && !vault.is_empty() && vault != m.space.vault {
+        r = no("The pending draft belongs to a different vault. Resolve it in the original vault first.")
+    }
+    if r.ok && !vault.is_empty() && vault != m.space.vault && one(arg(a, 0), "input pick click submit resolve") { r = no("Open the requested vault first. This action belongs to a different window state.") }
+    if r.ok && !vault.is_empty() && vault != m.space.vault {
+        r = run(mut m, ["vault", vault.clone()])
+        d.render = true
+        if r.ok { reset_vault_views(mut d); draw(mut d, m) }
+    }
+    if r.ok {
+        if arg(a, 0) == "click" {
+            let id = std.num.parse_u64(arg(a, 1)) ?? std.u64.MAX
+            if a.len() > 2 && a[2] != d.revision { r = no("The window changed. Run ui again.") }
+            else if id < d.controls.len() && (d.conflict == 0 || id == d.controls.len() - 1) && (d.pop.kind.is_empty() || id >= d.menuCount) {
+                let cmd = d.controls[id].args.clone()
+                set(d.buttons[id], "performClick:", 0)
+                if pressed(d.buttons[id]) { r = invoke(mut d, mut m, cmd) }
+                else { r = no("The native control did not activate.") }
+            } else { r = no("Refresh ui to find the current control id.") }
+        } else { r = live_cmd(mut d, mut m, a) }
+    }
+    if d.render { draw(mut d, m) }
+    r
+}
+priv fn desktop_batch(mut d: Shell, mut m: Model, req: Request) -> Reply needs { Mac, std.sys.Fs, std.sys.Process } {
+    let items = batch_steps(req.args)
+    if items.is_empty() { return bad_batch() }
+    let rows: Vec<str> = []
+    let vault = req.vault.clone()
+    for a in items {
+        let r = dispatch(mut d, mut m, a, vault)
+        vault = ""
+        rows.push(result(r))
+        if !r.ok { return batch_reply(rows, false) }
+    }
+    batch_reply(rows, true)
+}

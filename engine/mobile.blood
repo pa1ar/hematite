@@ -1,0 +1,209 @@
+namespace hematite
+
+// C entry points for the iPhone app, built with --emit staticlib. Blood holds
+// the note index behind a sealed handle. Swift owns files, network and UI.
+// Calls that return text leave it in the shelf and report its length. The
+// caller sizes a buffer and collects it with hematite_take.
+priv struct Shelf {
+    model: Model
+    at: Map<str, u64>
+    reply: str = ""
+}
+@derive(std.Json)
+pub struct NoteRow {
+    pub path: str
+    pub preview: str
+}
+@derive(std.Json)
+pub struct NoteFacts {
+    pub relations: Relations
+    pub headings: Vec<str>
+    pub tags: Vec<str>
+    pub words: u64
+}
+priv const NO_SHELF: u64 = std.u64.MAX
+
+priv fn answer(shelf: u64, f: |Model| -> str from { f }) -> u64 {
+    std.hot.try_with_box_mut<Shelf, u64>(shelf, |mut s| {
+        s.reply = f(s.model)
+        s.reply.len()
+    }) ?? NO_SHELF
+}
+priv fn words_of(bytes: [u8]) -> str { bytes.to_str() ?? "" }
+
+@export("hematite_open")
+pub fn mobile_open() -> u64 {
+    std.hot.try_box_new_shared(Shelf { model: Model { dir: "", notes: [] }, at: Map.new<str, u64>() }).ok() ?? 0
+}
+@export("hematite_close")
+pub fn mobile_close(shelf: u64) -> bool { std.hot.try_box_drop<Shelf>(shelf) }
+
+@export("hematite_put")
+pub fn mobile_put(shelf: u64, path: [u8], text: [u8]) -> bool {
+    let note = parse(words_of(path), words_of(text))
+    std.hot.try_with_box_mut<Shelf, bool>(shelf, |mut s| {
+        if s.at.get_cloned(note.path) is .Some(i) { s.model.notes[i] = note.clone() }
+        else {
+            s.at.insert(note.path.clone(), s.model.notes.len())
+            s.model.notes.push(note.clone())
+        }
+        true
+    }) ?? false
+}
+@export("hematite_remove")
+pub fn mobile_remove(shelf: u64, path: [u8]) -> bool {
+    let key = words_of(path)
+    std.hot.try_with_box_mut<Shelf, bool>(shelf, |mut s| {
+        let gone = s.at.get_cloned(key) ?? return false
+        let _ = s.model.notes.remove(gone) ?? return false
+        s.at.clear()
+        for i in 0..s.model.notes.len() { s.at.insert(s.model.notes[i].path.clone(), i) }
+        true
+    }) ?? false
+}
+// The search box: names first, then text, in the order the Mac lists them.
+@export("hematite_find")
+pub fn mobile_find(shelf: u64, query: [u8], names_only: bool) -> u64 {
+    let q = words_of(query)
+    answer(shelf, |m| {
+        let rows: Vec<NoteRow> = []
+        for i in file_hits(m, q, names_only, false) { rows.push(NoteRow { path: m.notes[i].path.clone(), preview: preview(m.notes[i]) }) }
+        std.json.encode(rows)
+    })
+}
+@export("hematite_facts")
+pub fn mobile_facts(shelf: u64, path: [u8]) -> u64 {
+    let p = words_of(path)
+    answer(shelf, |m| {
+        let i = find_note(m.notes, p)
+        if i == m.notes.len() { return "null" }
+        let n = m.notes[i]
+        let r = relations(m, i)
+        r.backlinks.sort() // notes arrive here in any order
+        std.json.encode(NoteFacts { relations: r, headings: n.headings.clone(), tags: n.tags.clone(), words: n.words })
+    })
+}
+// Every line that links here, cut around the link so the app can mark it.
+@derive(std.Json)
+pub struct Mention {
+    pub path: str
+    pub before: str
+    pub link: str
+    pub after: str
+}
+@export("hematite_mentions")
+pub fn mobile_mentions(shelf: u64, path: [u8]) -> u64 {
+    let p = words_of(path)
+    answer(shelf, |m| {
+        let found: Vec<Mention> = []
+        let i = find_note(m.notes, p)
+        if i == m.notes.len() { return "[]" }
+        let ids = index_paths(m.notes)
+        for j in 0..m.notes.len() {
+            if j == i || m.notes[j].links.is_empty() { continue }
+            let n = m.notes[j]
+            let here = false
+            for link in n.links { if link_id(ids, n.path, link, m.notes.len()) == i { here = true; break } }
+            if !here { continue }
+            let fenced = ""
+            for line in n.text.split("\n") {
+                let in_code = !fenced.is_empty()
+                fenced = next_fence(line, fenced)
+                if in_code || !fenced.is_empty() { continue }
+                let at = next_wiki(line, 0)
+                while at < line.len() {
+                    let right = line.find_from("]]", at + 2) ?? break
+                    let key = line[at + 2..right].clone().split("|")[0].split("#")[0].trim()
+                    if !key.is_empty() && link_id(ids, n.path, key, m.notes.len()) == i {
+                        found.push(Mention { path: n.path.clone(), before: line[0..at].clone(), link: line[at..right + 2].clone(), after: line[right + 2..line.len()].clone() })
+                    }
+                    at = next_wiki(line, right + 2)
+                }
+            }
+        }
+        std.json.encode(found)
+    })
+}
+@export("hematite_move")
+pub fn mobile_move(shelf: u64, path: [u8], destination: [u8]) -> u64 {
+    let p = words_of(path)
+    let dest = words_of(destination)
+    answer(shelf, |m| {
+        let i = find_note(m.notes, p)
+        std.json.encode(if i == m.notes.len() { MovePlan { error: "This note is gone.", edits: [] } } else { plan_move(m, i, dest) })
+    })
+}
+@export("hematite_merge")
+pub fn mobile_merge(shelf: u64, path: [u8], destination: [u8]) -> u64 {
+    let p = words_of(path)
+    let dest = words_of(destination)
+    answer(shelf, |m| {
+        let i = find_note(m.notes, p)
+        let j = find_note(m.notes, dest)
+        std.json.encode(if i == m.notes.len() || j == m.notes.len() { MovePlan { error: "This note is gone.", edits: [] } } else { plan_merge(m, i, j) })
+    })
+}
+// Tags and properties of every note that has any, for the sidebar lists and for what is offered while typing.
+@derive(std.Json)
+pub struct LabelValue {
+    pub name: str
+    pub list: bool
+    pub values: Vec<str>
+}
+@derive(std.Json)
+pub struct NoteLabels {
+    pub path: str
+    pub tags: Vec<str>
+    pub properties: Vec<LabelValue>
+}
+@export("hematite_labels")
+pub fn mobile_labels(shelf: u64) -> u64 {
+    answer(shelf, |m| {
+        let all: Vec<NoteLabels> = []
+        for n in m.notes {
+            let found: Vec<LabelValue> = []
+            if n.text.starts_with("---") { for (name, list, values) in property_items(n.text) { found.push(LabelValue { name: name.clone(), list, values: values.clone() }) } }
+            if n.tags.is_empty() && found.is_empty() { continue }
+            all.push(NoteLabels { path: n.path.clone(), tags: n.tags.clone(), properties: found })
+        }
+        std.json.encode(all)
+    })
+}
+// The Mac's property editor: every unrelated byte of the note stays.
+@derive(std.Json)
+pub struct PropertyEdit {
+    pub ok: bool
+    pub text: str
+}
+@export("hematite_property")
+pub fn mobile_property(shelf: u64, text: [u8], name: [u8], value: [u8], remove: bool) -> u64 {
+    let (ok, done) = property_edit(words_of(text), words_of(name), words_of(value), remove)
+    let reply = std.json.encode(PropertyEdit { ok, text: done })
+    answer(shelf, |_m| reply.clone())
+}
+// A wiki link's destination, or nothing when it is missing or ambiguous.
+@export("hematite_resolve")
+pub fn mobile_resolve(shelf: u64, origin: [u8], target: [u8]) -> u64 {
+    let from = words_of(origin)
+    let name = words_of(target).split("|")[0].split("#")[0].trim()
+    answer(shelf, |m| {
+        let j = if name.is_empty() { m.notes.len() } else { link_id(index_paths(m.notes), from, name, m.notes.len()) }
+        if j == m.notes.len() { "" } else { m.notes[j].path.clone() }
+    })
+}
+@export("hematite_plan")
+pub fn mobile_plan(shelf: u64, listings: [u8]) -> u64 {
+    let input = std.json.decode<SyncInput>(words_of(listings)) ?? return NO_SHELF
+    let plan = std.json.encode(sync_plan(input))
+    answer(shelf, |_m| plan.clone())
+}
+@export("hematite_take")
+pub fn mobile_take(shelf: u64, mut out: [u8]) -> bool {
+    std.hot.try_with_box_mut<Shelf, bool>(shelf, |mut s| {
+        let bytes = std.bytes.of_str(s.reply)
+        if out.len() != bytes.len() { return false }
+        for i in 0..bytes.len() { out[i] = bytes[i] }
+        s.reply = ""
+        true
+    }) ?? false
+}

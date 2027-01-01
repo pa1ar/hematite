@@ -1,0 +1,1566 @@
+namespace hematite
+
+@derive(std.Json)
+pub struct Table {
+    pub title: str
+    pub columns: Vec<str>
+    pub ids: Vec<str> = []
+    pub views: Vec<str> = []
+    pub paths: Vec<str>
+    pub rows: Vec<Vec<str>>
+    pub error: str
+}
+
+priv struct BaseBad { message: str }
+priv struct BaseLine { indent: u64, text: str, number: u64 }
+priv enum BaseYaml {
+    Text { value: str, quoted: bool },
+    List { items: Vec<BaseYaml> },
+    Map { fields: Vec<(str, BaseYaml)> },
+}
+priv enum BaseValue {
+    Null,
+    Bool { on: bool },
+    Num { n: f64 },
+    Text { text: str },
+    Date { text: str },
+    Link { target: str, shown: str },
+    List { items: Vec<BaseValue> },
+}
+priv struct BaseEntry { key: str, start: u64, end: u64, value: Option<BaseYaml> }
+priv struct BaseToken { kind: str, text: str }
+priv struct BaseExpr { op: str, name: str, value: BaseValue, kids: Vec<BaseExpr> }
+priv struct BaseParser { tokens: Vec<BaseToken>, at: u64, formulas: Vec<(str, str)>, stack: Vec<str>, nodes: u64, depth: u64 }
+priv struct BaseRow { path: str, name: str, stem: str, folder: str, size: u64, modified: i64, fields: Vec<(str, BaseValue)>, tags: Vec<str>, links: Vec<str>, backlinks: Vec<str> = [] }
+priv struct BaseHit { row: BaseRow, keys: Vec<BaseValue> }
+
+priv fn base_low(s: str) -> str { std.text.ascii_lower_str(s) }
+
+priv fn base_one_of(s: str, words: str) -> bool { " $words ".contains(" $s ") }
+
+priv fn base_blank(b: u8) -> bool { b == 32 || b == 9 || b == 13 }
+
+priv fn base_has_at(text: str, at: u64, needle: str) -> bool {
+    at + needle.len() <= text.len() && std.text.matches_at(text, at, needle)
+}
+
+// YAML subset
+
+priv fn base_hex(text: str) -> u32 fails { BaseBad } {
+    let n: u32 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let d: u32 = if b >= 48 && b <= 57 { b.to_u32() - 48 } else if b >= 97 && b <= 102 { b.to_u32() - 87 } else if b >= 65 && b <= 70 { b.to_u32() - 55 } else { fail BaseBad { message: "Invalid Unicode escape" } }
+        n = n * 16 + d
+    }
+    if n >= 55296 && n <= 57343 { fail BaseBad { message: "Unsupported Unicode escape" } }
+    n
+}
+
+// Reads a quoted string starting at its opening quote and moves past the closing one.
+priv fn base_quoted(text: str, mut at: u64) -> str fails { BaseBad } {
+    let quote = text.byte(at)
+    let out = ""
+    at += 1
+    let from = at
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == quote {
+            out.push(text[from..at])
+            at += 1
+            if quote == 39 && at < text.len() && text.byte(at) == 39 {
+                out.push("'")
+                at += 1
+                from = at
+                continue
+            }
+            return out
+        }
+        if b == 92 && quote == 34 {
+            out.push(text[from..at])
+            if at + 1 >= text.len() { break }
+            let c = text.byte(at + 1)
+            at += 2
+            if c == 110 { out.push("\n") }
+            else if c == 116 { out.push("\t") }
+            else if c == 114 { out.push("\r") }
+            else if c == 34 || c == 92 || c == 47 { out.push(text[at - 1..at]) }
+            else if c == 117 && at + 4 <= text.len() && text.is_char_boundary(at + 4) {
+                out.push(std.text.from_scalar(base_hex(text[at..at + 4].clone())?))
+                at += 4
+            } else { fail BaseBad { message: "Unsupported escape in quoted text" } }
+            from = at
+            continue
+        }
+        at += 1
+    }
+    fail BaseBad { message: "Quoted text is not closed" }
+}
+
+// Reads one inline value and leaves `at` directly after it.
+priv fn base_inline(text: str, mut at: u64, flow: bool) -> BaseYaml fails { BaseBad } {
+    let origin = at
+    while at < text.len() && base_blank(text.byte(at)) { at += 1 }
+    if at >= text.len() || (text.byte(at) == 35 && (at > origin || at == 0)) {
+        at = origin
+        return BaseYaml.Text { value: "", quoted: false }
+    }
+    let b = text.byte(at)
+    if b == 34 || b == 39 {
+        let value = base_quoted(text, mut at)?
+        return BaseYaml.Text { value, quoted: true }
+    }
+    if b == 91 {
+        at += 1
+        let items: Vec<BaseYaml> = []
+        while true {
+            while at < text.len() && base_blank(text.byte(at)) { at += 1 }
+            if at >= text.len() { fail BaseBad { message: "Inline list is not closed on its line" } }
+            if text.byte(at) == 93 {
+                at += 1
+                return BaseYaml.List { items }
+            }
+            items.push(base_inline(text, mut at, true)?)
+            while at < text.len() && base_blank(text.byte(at)) { at += 1 }
+            if at < text.len() && text.byte(at) == 44 { at += 1 }
+            else if at >= text.len() || text.byte(at) != 93 { fail BaseBad { message: "Invalid inline list" } }
+        }
+    }
+    if base_has_at(text, at, "{}") {
+        at += 2
+        return BaseYaml.Map { fields: [] }
+    }
+    if b == 123 { fail BaseBad { message: "Inline YAML maps are not supported" } }
+    if b == 124 || b == 62 { fail BaseBad { message: "YAML block text is not supported" } }
+    if b == 38 || b == 42 || b == 33 || b == 37 || b == 64 || b == 96 {
+        fail BaseBad { message: "YAML anchors, aliases and tags are not supported. Quote values that start with ! & or *" }
+    }
+    let start = at
+    let end = at
+    while at < text.len() {
+        let c = text.byte(at)
+        if flow && (c == 44 || c == 91 || c == 93 || c == 123 || c == 125) { break }
+        if c == 35 && at > start && base_blank(text.byte(at - 1)) { break }
+        if c == 58 && (at + 1 == text.len() || base_blank(text.byte(at + 1))) { fail BaseBad { message: "Quote text that contains a colon followed by a space" } }
+        at += 1
+        if !base_blank(c) { end = at }
+    }
+    if end == start { fail BaseBad { message: "Empty item in inline list" } }
+    at = end
+    BaseYaml.Text { value: text[start..end].clone(), quoted: false }
+}
+
+priv fn base_scalar(text: str) -> BaseYaml fails { BaseBad } {
+    let at: u64 = 0
+    let value = base_inline(text, mut at, false)?
+    let rest = text[at..text.len()].clone()
+    if !rest.trim().is_empty() && !(base_blank(rest.byte(0)) && rest.trim().starts_with("#")) && !(at == 0 && rest.starts_with("#")) {
+        fail BaseBad { message: "Unexpected text after a value: ${rest.trim()}" }
+    }
+    value
+}
+
+// Splits `key: value`, returning the key and the offset after the colon.
+priv fn base_key(text: str) -> Option<(str, u64)> {
+    if text.is_empty() || text.starts_with("- ") || text == "-" { return .None }
+    let first = text.byte(0)
+    if first == 34 || first == 39 {
+        let at: u64 = 0
+        let key = try { base_quoted(text, mut at)? } catch { BaseBad { .. } => return .None }
+        if at < text.len() && text.byte(at) == 58 && (at + 1 == text.len() || base_blank(text.byte(at + 1))) { return .Some((key, at + 1)) }
+        return .None
+    }
+    if "[]{}#&*!|>%@`,?".contains(text[0..text.floor_char_boundary(1)].clone()) && first < 128 { return .None }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 35 && i > 0 && base_blank(text.byte(i - 1)) { return .None }
+        if b == 58 && (i + 1 == text.len() || base_blank(text.byte(i + 1))) {
+            if i == 0 { return .None }
+            return .Some((text[0..i].trim(), i + 1))
+        }
+    }
+    .None
+}
+
+priv fn base_at_line(line: u64, message: str) -> BaseBad { BaseBad { message: "Line $line: $message" } }
+
+priv fn base_node(mut lines: Vec<BaseLine>, mut at: u64, indent: u64, depth: u64) -> BaseYaml fails { BaseBad } {
+    let number = lines[at].number
+    if depth > 40 { fail base_at_line(number, "YAML is nested too deeply") }
+    let head = lines[at].text.clone()
+    if head == "-" || head.starts_with("- ") {
+        let items: Vec<BaseYaml> = []
+        while at < lines.len() && lines[at].indent == indent {
+            let text = lines[at].text.clone()
+            let line = lines[at].number
+            if text != "-" && !text.starts_with("- ") { break }
+            let rest = text[1..text.len()].trim()
+            if rest.is_empty() || rest.starts_with("#") {
+                at += 1
+                if at < lines.len() && lines[at].indent > indent {
+                    let deeper = lines[at].indent
+                    items.push(base_node(mut lines, mut at, deeper, depth + 1)?)
+                } else { items.push(BaseYaml.Text { value: "", quoted: false }) }
+                continue
+            }
+            if rest == "-" || rest.starts_with("- ") || base_key(rest).is_some() {
+                let deeper = indent + text.len() - rest.len()
+                lines[at] = BaseLine { indent: deeper, text: rest, number: line }
+                items.push(base_node(mut lines, mut at, deeper, depth + 1)?)
+                continue
+            }
+            items.push(try { base_scalar(rest)? } catch { BaseBad { message } => fail base_at_line(line, message) })
+            at += 1
+        }
+        if at < lines.len() && lines[at].indent > indent { fail base_at_line(lines[at].number, "Unexpected indentation") }
+        return BaseYaml.List { items }
+    }
+    if base_key(head).is_none() {
+        let value = try { base_scalar(head)? } catch { BaseBad { message } => fail base_at_line(number, message) }
+        at += 1
+        return value
+    }
+    let fields: Vec<(str, BaseYaml)> = []
+    while at < lines.len() && lines[at].indent == indent {
+        let text = lines[at].text.clone()
+        let line = lines[at].number
+        let .Some((key, colon)) = base_key(text) else { fail base_at_line(line, "Expected `key: value`") }
+        for (old, _) in fields { if old == key { fail base_at_line(line, "Duplicate key $key") } }
+        let rest = text[colon..text.len()].trim()
+        at += 1
+        if rest.is_empty() || rest.starts_with("#") {
+            if at < lines.len() && (lines[at].indent > indent || (lines[at].indent == indent && (lines[at].text == "-" || lines[at].text.starts_with("- ")))) {
+                let deeper = lines[at].indent
+                fields.push((key, base_node(mut lines, mut at, deeper, depth + 1)?))
+            } else { fields.push((key, BaseYaml.Text { value: "", quoted: false })) }
+            continue
+        }
+        fields.push((key, try { base_scalar(rest)? } catch { BaseBad { message } => fail base_at_line(line, message) }))
+    }
+    if at < lines.len() && lines[at].indent > indent { fail base_at_line(lines[at].number, "Unexpected indentation or text over several lines") }
+    BaseYaml.Map { fields }
+}
+
+priv fn base_yaml(text: str) -> BaseYaml fails { BaseBad } {
+    let lines: Vec<BaseLine> = []
+    let number: u64 = 0
+    for raw in text.split("\n") {
+        number += 1
+        let body = raw.trim()
+        if body.is_empty() || body.starts_with("#") || (body == "---" && lines.is_empty()) { continue }
+        let indent: u64 = 0
+        while raw.byte(indent) == 32 { indent += 1 }
+        if raw.byte(indent) == 9 { fail base_at_line(number, "Use spaces, not tabs, for indentation") }
+        lines.push(BaseLine { indent, text: body, number })
+    }
+    if lines.is_empty() { return BaseYaml.Text { value: "", quoted: false } }
+    let at: u64 = 0
+    let indent = lines[0].indent
+    let out = base_node(mut lines, mut at, indent, 0)?
+    if at < lines.len() { fail base_at_line(lines[at].number, "Unexpected line") }
+    out
+}
+
+// Frontmatter
+
+// Index of the closing fence, 0 when the text has no frontmatter.
+priv fn base_close(lines: Vec<str>) -> u64 fails { BaseBad } {
+    if std.text.trim_end(lines[0]) != "---" { return 0 }
+    for i in 1..lines.len() { if std.text.trim_end(lines[i]) == "---" { return i } }
+    fail BaseBad { message: "Frontmatter has no closing ---" }
+}
+
+priv fn base_entries(lines: Vec<str>, close: u64) -> Vec<BaseEntry> fails { BaseBad } {
+    let out: Vec<BaseEntry> = []
+    let i: u64 = 1
+    while i < close {
+        let line = lines[i].clone()
+        if line.trim().is_empty() || line.starts_with("#") {
+            i += 1
+            continue
+        }
+        let .Some((key, colon)) = base_key(line) else { fail base_at_line(i + 1, "Unsupported frontmatter") }
+        if base_blank(line.byte(0)) { fail base_at_line(i + 1, "Unexpected indentation") }
+        let end = i + 1
+        for j in i + 1..close {
+            let next = lines[j].clone()
+            if next.trim().is_empty() || next.starts_with("#") { continue }
+            if !base_blank(next.byte(0)) && !next.starts_with("- ") && next.trim() != "-" { break }
+            end = j + 1
+        }
+        let block = std.text.join(lines.slice(i, end), "\n")
+        let value: Option<BaseYaml> = try {
+            match base_yaml(block)? {
+                BaseYaml.Map { fields } => .Some(fields[0].1.clone()),
+                _ => .None,
+            }
+        } catch {
+            BaseBad { message } => {
+                let rest = line[colon..line.len()].trim()
+                if end == i + 1 && (rest.starts_with("\"") || rest.starts_with("'") || rest.starts_with("[") || rest.starts_with("{")) && (message.contains("not closed") || rest == "{") {
+                    fail base_at_line(i + 1, "Value is not closed")
+                }
+                .None
+            }
+        }
+        out.push(BaseEntry { key, start: i, end, value })
+        i = end
+    }
+    out
+}
+
+priv fn base_escape(text: str) -> str {
+    let s = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"$s\""
+}
+
+priv fn base_raw(lines: Vec<str>, entry: BaseEntry) -> str {
+    let text = std.text.join(lines.slice(entry.start, entry.end), "\n")
+    let .Some((_, colon)) = base_key(text.split("\n")[0]) else { return text.trim() }
+    text[colon..text.len()].trim()
+}
+
+// Text for one value. `.None` marks shapes the property editor must not rewrite.
+priv fn base_display(value: BaseYaml) -> Option<str> {
+    match value {
+        BaseYaml.Text { value: text, quoted } => .Some(if !quoted && base_one_of(text, "null ~ Null NULL") { "" } else { text.clone() }),
+        BaseYaml.Map { .. } => .None,
+        BaseYaml.List { items } => {
+            let words: Vec<str> = []
+            let exact = false
+            for item in items {
+                let BaseYaml.Text { value: text, .. } = item else { return .None }
+                if text.is_empty() || text.trim() != text || text.contains(",") || text.contains("\"") || text.contains("\n") || (text.starts_with("[") && !text.starts_with("[[")) { exact = true }
+                words.push(text.clone())
+            }
+            if !exact { return .Some(std.text.join(words, ", ")) }
+            let escaped: Vec<str> = []
+            for word in words { escaped.push(base_escape(word)) }
+            .Some("[${std.text.join(escaped, ", ")}]")
+        }
+    }
+}
+
+priv fn base_unmark(text: str) -> str {
+    let mark = std.text.from_scalar(65279)
+    if text.starts_with(mark) { text[mark.len()..text.len()].clone() } else { text.clone() }
+}
+
+priv fn properties(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let lines = base_unmark(text).split("\n")
+    let entries = try { base_entries(lines, base_close(lines)?)? } catch { BaseBad { .. } => return out }
+    for entry in entries {
+        let shown: Option<str> = if entry.value is .Some(value) { base_display(value) } else { .None }
+        out.push((entry.key.clone(), shown ?? base_raw(lines, entry)))
+    }
+    out
+}
+
+// The same properties with their values apart, and whether each one is a list.
+priv fn property_items(text: str) -> Vec<(str, bool, Vec<str>)> {
+    let out: Vec<(str, bool, Vec<str>)> = []
+    let lines = base_unmark(text).split("\n")
+    let entries = try { base_entries(lines, base_close(lines)?)? } catch { BaseBad { .. } => return out }
+    for entry in entries {
+        let many = false
+        let words: Vec<str> = []
+        if entry.value is .Some(value) {
+            if value is BaseYaml.Text { value: word, .. } { if !word.is_empty() { words.push(word.clone()) } }
+            if value is BaseYaml.List { items } {
+                many = true
+                for item in items { if item is BaseYaml.Text { value: word, .. } { words.push(word.clone()) } }
+            }
+        }
+        out.push((entry.key.clone(), many, words))
+    }
+    out
+}
+
+priv fn base_format(text: str, quoted: bool, flow: bool) -> str fails { BaseBad } {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 { fail BaseBad { message: "Control characters are not supported in properties" } }
+    }
+    if text.is_empty() { return if quoted || flow { "\"\"" } else { "" } }
+    let first = text.byte(0)
+    let digit = text.len() > 1 && text.byte(1) >= 48 && text.byte(1) <= 57
+    let unsafe_start = first < 128 && "-?:,[]{}#&*!|>'\"%@`".contains(text[0..text.floor_char_boundary(1)].clone()) && !(first == 45 && digit)
+    if quoted || unsafe_start || text.trim() != text || text.contains(": ") || text.contains(" #") || text.ends_with(":") || text.contains("\n") || text.contains("\t") || text.contains("\r") || base_one_of(text, "null ~ Null NULL") {
+        return base_escape(text)
+    }
+    if flow && (text.contains(",") || text.contains("[") || text.contains("]") || text.contains("{") || text.contains("}")) { return base_escape(text) }
+    text.clone()
+}
+
+priv fn base_split(value: str, tags: bool) -> Vec<str> fails { BaseBad } {
+    let out: Vec<str> = []
+    let text = value.trim()
+    if text.starts_with("[") && !text.starts_with("[[") {
+        let BaseYaml.List { items } = base_scalar(text)? else { fail BaseBad { message: "Invalid list" } }
+        for item in items {
+            let BaseYaml.Text { value: word, .. } = item else { fail BaseBad { message: "Nested lists are not supported" } }
+            out.push(word.clone())
+        }
+    } else {
+        for part in text.split(",") { if !part.trim().is_empty() { out.push(part.trim()) } }
+    }
+    if !tags { return out }
+    let clean: Vec<str> = []
+    for word in out { clean.push(if word.starts_with("#") { word[1..word.len()].clone() } else { word.clone() }) }
+    clean
+}
+
+priv fn base_edit(text: str, name: str, value: str, remove: bool) -> str fails { BaseBad } {
+    let key = name.trim()
+    if key.is_empty() || key.contains("\n") || key.contains("\r") { fail BaseBad { message: "Property name must be one non-empty line" } }
+    let lines = text.split("\n")
+    let close = base_close(lines)?
+    let entries = base_entries(lines, close)?
+    let found: Option<u64> = .None
+    for i in 0..entries.len() {
+        if base_low(entries[i].key) != base_low(key) { continue }
+        if found.is_some() { fail BaseBad { message: "Property $key is defined more than once" } }
+        found = .Some(i)
+    }
+    if remove && found.is_none() { fail BaseBad { message: "Property $key does not exist" } }
+    let tail = if close > 0 && lines[0].ends_with("\r") || close == 0 && lines.len() > 1 && lines[0].ends_with("\r") { "\r" } else { "" }
+
+    // What is there now, and in which shape
+    let start = close
+    let end = close
+    let prefix = "${base_format(key, false, true)?}:"
+    let comment = tail.clone()
+    let listed = base_one_of(base_low(key), "tags aliases cssclasses")
+    let inline = false
+    let quoted = false
+    let pad = "  "
+    let kept: Vec<str> = []
+    if found is .Some(i) {
+        let entry = entries[i]
+        start = entry.start
+        end = entry.end
+        let shape = "Property $key uses YAML that Hematite cannot edit safely"
+        let .Some(old) = entry.value else { fail BaseBad { message: shape } }
+        if base_display(old).is_none() { fail BaseBad { message: shape } }
+        let line = lines[start].clone()
+        let .Some((_, colon)) = base_key(line) else { fail BaseBad { message: shape } }
+        let at = colon
+        let first = base_inline(line, mut at, false)?
+        prefix = line[0..colon].clone()
+        comment = line[at..line.len()].clone()
+        if old is BaseYaml.Text { quoted: q, .. } { quoted = q }
+        if old is BaseYaml.List { items } {
+            listed = true
+            inline = first is BaseYaml.List { .. }
+            for item in items { if item is BaseYaml.Text { value: v, quoted: q } { if q { kept.push(v.clone()) } } }
+        }
+        if !remove && end > start + 1 {
+            if !listed { fail BaseBad { message: shape } }
+            for j in start + 1..end {
+                let row = lines[j].clone()
+                let body = row.trim()
+                if !body.starts_with("- ") && body != "-" { fail BaseBad { message: "Property $key has comments or gaps inside its list. Edit it in the note" } }
+                let dash: u64 = 1
+                base_inline(body, mut dash, false)?
+                if !body[dash..body.len()].trim().is_empty() { fail BaseBad { message: "Property $key has comments inside its list. Edit it in the note" } }
+                if j == start + 1 { pad = row[0..row.find("-") ?? 0].clone() }
+            }
+        }
+    }
+
+    let out: Vec<str> = []
+    for i in 0..start { out.push(lines[i].clone()) }
+    if close == 0 { out.push("---$tail") }
+    if !remove {
+        if !listed && !quoted && value.trim().starts_with("[") && !value.trim().starts_with("[[") {
+            listed = try { base_split(value, false)?; true } catch { BaseBad { .. } => false }
+            inline = listed
+        }
+        if listed {
+            let words: Vec<str> = []
+            for word in base_split(value, base_low(key) == "tags")? { words.push(base_format(word, kept.contains(word), true)?) }
+            if inline || words.is_empty() { out.push("$prefix [${std.text.join(words, ", ")}]$comment") }
+            else {
+                out.push("$prefix$comment")
+                for word in words { out.push("$pad- $word$tail") }
+            }
+        } else {
+            let word = base_format(value, quoted, false)?
+            out.push(if word.is_empty() { "$prefix$comment" } else { "$prefix $word$comment" })
+        }
+    }
+    if close == 0 {
+        out.push("---$tail")
+        for line in lines { out.push(line.clone()) }
+        return std.text.join(out, "\n")
+    }
+    let empty = remove
+    for i in 1..close { if (i < start || i >= end) && !lines[i].trim().is_empty() { empty = false } }
+    if empty && (close + 1 == lines.len() || std.text.trim_end(lines[close + 1]) != "---") {
+        return std.text.join(lines.slice(close + 1, lines.len()), "\n")
+    }
+    for i in end..lines.len() { out.push(lines[i].clone()) }
+    std.text.join(out, "\n")
+}
+
+priv fn property_edit(text: str, key: str, value: str, remove: bool) -> (bool, str) {
+    let body = base_unmark(text)
+    try {
+        let done = base_edit(body, key, value, remove)?
+        (true, "${text[0..text.len() - body.len()].clone()}$done")
+    } catch { BaseBad { message } => (false, message) }
+}
+
+// Values
+
+priv fn base_text(text: str) -> BaseValue { BaseValue.Text { text: text.clone() } }
+
+priv fn base_bool(on: bool) -> BaseValue { BaseValue.Bool { on } }
+
+priv fn base_link(text: str) -> BaseValue {
+    let inner = text.trim()
+    if inner.starts_with("[[") && inner.ends_with("]]") && inner.len() > 4 { inner = inner[2..inner.len() - 2].clone() }
+    let parts = inner.split("|")
+    let target = parts[0].split("#")[0].trim()
+    let shown = if parts.len() > 1 { parts[1].trim() } else { parts[0].trim() }
+    BaseValue.Link { target, shown }
+}
+
+priv fn base_number(text: str) -> Option<f64> {
+    let digits = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 48 && b <= 57 { digits = true }
+        else if b != 43 && b != 45 && b != 46 && b != 101 && b != 69 { return .None }
+    }
+    if !digits || text.byte(0) == 101 || text.byte(0) == 69 { return .None }
+    let n = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(n) { .Some(n) } else { .None }
+}
+
+priv fn base_is_date(text: str) -> bool {
+    if text.len() < 10 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let digit = b >= 48 && b <= 57
+        if i < 10 { if (i == 4 || i == 7) != (b == 45) || (i != 4 && i != 7 && !digit) { return false } }
+        else if i == 10 { if b != 32 && b != 84 { return false } }
+        else if !digit && b != 58 && b != 46 && b != 43 && b != 45 && b != 90 { return false }
+    }
+    let month = base_number(text[5..7].clone()) ?? 0.0
+    let day = base_number(text[8..10].clone()) ?? 0.0
+    text.len() != 11 && month >= 1.0 && month <= 12.0 && day >= 1.0 && day <= 31.0
+}
+
+priv fn base_value(yaml: BaseYaml) -> BaseValue {
+    match yaml {
+        BaseYaml.Text { value, quoted } => {
+            if value.starts_with("[[") && value.ends_with("]]") && value.split("]]").len() == 2 { return base_link(value) }
+            if quoted { return base_text(value) }
+            if value.is_empty() || base_one_of(value, "null ~ Null NULL") { return BaseValue.Null }
+            if base_one_of(value, "true True TRUE") { return base_bool(true) }
+            if base_one_of(value, "false False FALSE") { return base_bool(false) }
+            if base_number(value) is .Some(n) { return BaseValue.Num { n } }
+            if base_is_date(value) { return BaseValue.Date { text: value.replace(" ", "T") } }
+            base_text(value)
+        }
+        BaseYaml.List { items } => {
+            let out: Vec<BaseValue> = []
+            for item in items { out.push(base_value(item)) }
+            BaseValue.List { items: out }
+        }
+        BaseYaml.Map { .. } => BaseValue.Null,
+    }
+}
+
+priv fn base_show(value: BaseValue) -> str {
+    match value {
+        BaseValue.Null => "",
+        BaseValue.Bool { on } => if on { "true" } else { "false" },
+        BaseValue.Num { n } => if std.f64.trunc(n) == n && std.f64.abs(n) < 1e15 { "${std.f64.to_i64(n)}" } else { "$n" },
+        BaseValue.Text { text } => text.clone(),
+        BaseValue.Date { text } => text.replace("T", " "),
+        BaseValue.Link { shown, .. } => shown.clone(),
+        BaseValue.List { items } => {
+            let words: Vec<str> = []
+            for item in items { words.push(base_show(item)) }
+            std.text.join(words, ", ")
+        }
+    }
+}
+
+priv fn base_truth(value: BaseValue) -> bool {
+    match value {
+        BaseValue.Null => false,
+        BaseValue.Bool { on } => on,
+        BaseValue.Num { n } => n != 0.0,
+        BaseValue.Text { text } => !text.is_empty(),
+        BaseValue.List { items } => !items.is_empty(),
+        _ => true,
+    }
+}
+
+priv fn base_same_file(a: str, b: str) -> bool {
+    let x = base_low(a)
+    let y = base_low(b)
+    if x.ends_with(".md") { x = x[0..x.len() - 3].clone() }
+    if y.ends_with(".md") { y = y[0..y.len() - 3].clone() }
+    if x == y { return true }
+    if x.contains("/") && y.contains("/") { return false }
+    let xs = x.split("/")
+    let ys = y.split("/")
+    xs[xs.len() - 1] == ys[ys.len() - 1]
+}
+
+priv fn base_equal(a: BaseValue, b: BaseValue) -> bool {
+    if a is BaseValue.Null { return b is BaseValue.Null }
+    if b is BaseValue.Null { return false }
+    if a is BaseValue.Num { n: x } { return if b is BaseValue.Num { n: y } { x == y } else { false } }
+    if a is BaseValue.Bool { on: x } { return if b is BaseValue.Bool { on: y } { x == y } else { false } }
+    if a is BaseValue.List { items: xs } {
+        let BaseValue.List { items: ys } = b else { return false }
+        if xs.len() != ys.len() { return false }
+        for i in 0..xs.len() { if !base_equal(xs[i], ys[i]) { return false } }
+        return true
+    }
+    if b is BaseValue.Num { .. } || b is BaseValue.Bool { .. } || b is BaseValue.List { .. } { return false }
+    if a is BaseValue.Link { target: x, .. } && b is BaseValue.Link { target: y, .. } { return base_same_file(x, y) }
+    if a is BaseValue.Link { target: x, .. } { if x == base_show(b) { return true } }
+    if b is BaseValue.Link { target: y, .. } { if y == base_show(a) { return true } }
+    base_show(a) == base_show(b)
+}
+
+priv fn base_rank(value: BaseValue) -> u64 {
+    match value {
+        BaseValue.Num { .. } => 0,
+        BaseValue.Bool { .. } => 1,
+        BaseValue.Null => 3,
+        _ => 2,
+    }
+}
+
+priv fn base_compare(a: BaseValue, b: BaseValue) -> i64 {
+    if a is BaseValue.Num { n: x } && b is BaseValue.Num { n: y } { return if x < y { -1 } else if x > y { 1 } else { 0 } }
+    let ra = base_rank(a)
+    let rb = base_rank(b)
+    if ra != rb { return if ra < rb { -1 } else { 1 } }
+    match std.text.cmp(base_low(base_show(a)), base_low(base_show(b))) { .Less => -1, .Equal => 0, .Greater => 1 }
+}
+
+// Expressions
+
+priv fn base_tokens(text: str) -> Vec<BaseToken> fails { BaseBad } {
+    let out: Vec<BaseToken> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if base_blank(b) || b == 10 {
+            at += 1
+            continue
+        }
+        let start = at
+        if b == 34 || b == 39 {
+            // Single quotes in expressions escape with a backslash, as in JavaScript.
+            let word = ""
+            let from = at + 1
+            at += 1
+            while at < text.len() && text.byte(at) != b {
+                if text.byte(at) == 92 && at + 1 < text.len() {
+                    word.push(text[from..at])
+                    let c = text.byte(at + 1)
+                    if c == 110 { word.push("\n") }
+                    else if c == 116 { word.push("\t") }
+                    else if c == 34 || c == 39 || c == 92 { word.push(text[at + 1..at + 2]) }
+                    else { fail BaseBad { message: "Unsupported escape in text: $text" } }
+                    at += 2
+                    from = at
+                } else { at += 1 }
+            }
+            if at >= text.len() { fail BaseBad { message: "Text is not closed in: $text" } }
+            word.push(text[from..at])
+            at += 1
+            out.push(BaseToken { kind: "text", text: word })
+            continue
+        }
+        if b >= 48 && b <= 57 {
+            while at < text.len() && ((text.byte(at) >= 48 && text.byte(at) <= 57) || (text.byte(at) == 46 && at + 1 < text.len() && text.byte(at + 1) >= 48 && text.byte(at + 1) <= 57)) { at += 1 }
+            out.push(BaseToken { kind: "number", text: text[start..at].clone() })
+            continue
+        }
+        if base_letter(b) {
+            while at < text.len() && (base_letter(text.byte(at)) || (text.byte(at) >= 48 && text.byte(at) <= 57)) { at += 1 }
+            if at + 1 < text.len() && text.byte(at) == 45 && base_letter(text.byte(at + 1)) {
+                fail BaseBad { message: "Write note[\"name-with-hyphen\"], or put spaces around minus, in: $text" }
+            }
+            out.push(BaseToken { kind: "name", text: text[start..at].clone() })
+            continue
+        }
+        if base_has_at(text, at, "==") || base_has_at(text, at, "!=") || base_has_at(text, at, "<=") || base_has_at(text, at, ">=") || base_has_at(text, at, "&&") || base_has_at(text, at, "||") { at += 2 }
+        else if b < 128 && "+-*/%<>!()[].,".contains(text[at..at + 1].clone()) { at += 1 }
+        else { fail BaseBad { message: "Unsupported character in: $text" } }
+        out.push(BaseToken { kind: "op", text: text[start..at].clone() })
+    }
+    out.push(BaseToken { kind: "end", text: "end" })
+    out
+}
+
+priv fn base_letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128 }
+
+priv fn base_peek(p: BaseParser, op: str) -> bool { p.tokens[p.at].kind == "op" && p.tokens[p.at].text == op }
+
+priv fn base_take(mut p: BaseParser, op: str) -> bool {
+    let hit = base_peek(p, op)
+    if hit { p.at += 1 }
+    hit
+}
+
+priv fn base_need(mut p: BaseParser, op: str) fails { BaseBad } {
+    if !base_take(mut p, op) { fail BaseBad { message: "Expected $op but found ${p.tokens[p.at].text}" } }
+}
+
+priv fn base_word(mut p: BaseParser, kind: str) -> str fails { BaseBad } {
+    let token = p.tokens[p.at].text.clone()
+    if p.tokens[p.at].kind != kind { fail BaseBad { message: "Expected a $kind but found $token" } }
+    p.at += 1
+    token
+}
+
+priv fn base_make(mut p: BaseParser, op: str, name: str, value: BaseValue, move kids: Vec<BaseExpr>) -> BaseExpr fails { BaseBad } {
+    p.nodes += 1
+    if p.nodes > 2000 { fail BaseBad { message: "Expression is too large" } }
+    BaseExpr { op: op.clone(), name: name.clone(), value: value.clone(), kids }
+}
+
+priv fn base_args(mut p: BaseParser, close: str, mut kids: Vec<BaseExpr>) fails { BaseBad } {
+    if base_take(mut p, close) { return }
+    while true {
+        kids.push(base_binary(mut p, 1)?)
+        if base_take(mut p, close) { return }
+        base_need(mut p, ",")?
+    }
+}
+
+priv fn base_arity(name: str, given: u64, least: u64, most: u64) fails { BaseBad } {
+    if given < least || given > most { fail BaseBad { message: "Wrong number of arguments for $name()" } }
+}
+
+priv fn base_file_field(mut p: BaseParser, name: str) -> BaseExpr fails { BaseBad } {
+    if !base_one_of(name, "name basename path folder ext size mtime tags links backlinks") { fail BaseBad { message: "file.$name is not supported" } }
+    base_make(mut p, "file", name, BaseValue.Null, [])?
+}
+
+priv fn base_formula(mut p: BaseParser, name: str) -> BaseExpr fails { BaseBad } {
+    if p.stack.contains(name) { fail BaseBad { message: "Formula $name refers to itself" } }
+    for (key, source) in p.formulas.clone() {
+        if key != name { continue }
+        let stack = p.stack.clone()
+        stack.push(name.clone())
+        let inner = BaseParser { tokens: base_tokens(source)?, at: 0, formulas: p.formulas.clone(), stack, nodes: p.nodes, depth: p.depth }
+        let out = base_whole(mut inner, source)?
+        p.nodes = inner.nodes
+        return out
+    }
+    fail BaseBad { message: "Formula $name does not exist" }
+}
+
+priv fn base_primary(mut p: BaseParser) -> BaseExpr fails { BaseBad } {
+    let kind = p.tokens[p.at].kind.clone()
+    let word = p.tokens[p.at].text.clone()
+    if kind == "end" { fail BaseBad { message: "Expression ends too early" } }
+    p.at += 1
+    if kind == "text" { return base_make(mut p, "value", "", base_text(word), [])? }
+    if kind == "number" {
+        let .Some(n) = base_number(word) else { fail BaseBad { message: "Invalid number $word" } }
+        return base_make(mut p, "value", "", BaseValue.Num { n }, [])?
+    }
+    if word == "(" {
+        let inner = base_binary(mut p, 1)?
+        base_need(mut p, ")")?
+        return inner
+    }
+    if word == "[" {
+        let kids: Vec<BaseExpr> = []
+        base_args(mut p, "]", mut kids)?
+        return base_make(mut p, "list", "", BaseValue.Null, kids)?
+    }
+    if word == "/" { fail BaseBad { message: "Regular expressions are not supported" } }
+    if kind != "name" { fail BaseBad { message: "Unexpected $word" } }
+    if base_take(mut p, "(") {
+        if !base_one_of(word, "if list link date number min max") { fail BaseBad { message: "Function $word() is not supported" } }
+        let kids: Vec<BaseExpr> = []
+        base_args(mut p, ")", mut kids)?
+        if word == "if" { base_arity(word, kids.len(), 2, 3)? }
+        else if word == "link" { base_arity(word, kids.len(), 1, 2)? }
+        else if word == "min" || word == "max" { base_arity(word, kids.len(), 1, 64)? }
+        else { base_arity(word, kids.len(), 1, 1)? }
+        return base_make(mut p, "global", word, BaseValue.Null, kids)?
+    }
+    if word == "true" || word == "false" { return base_make(mut p, "value", "", base_bool(word == "true"), [])? }
+    if word == "null" { return base_make(mut p, "value", "", BaseValue.Null, [])? }
+    if word == "this" {
+        base_need(mut p, ".")?
+        let name = base_word(mut p, "name")?
+        if name == "file" {
+            if !base_take(mut p, ".") { return base_make(mut p, "context", "", BaseValue.Null, [])? }
+            let field = base_word(mut p, "name")?
+            let e = base_file_field(mut p, field)?
+            e.op = "context-file"
+            return e
+        }
+        if name == "note" && base_take(mut p, ".") { name = base_word(mut p, "name")? }
+        return base_make(mut p, "context-note", name, BaseValue.Null, [])?
+    }
+    if word == "file" {
+        if !base_take(mut p, ".") { fail BaseBad { message: "`file` needs a field, such as file.name" } }
+        let name = base_word(mut p, "name")?
+        if !base_take(mut p, "(") { return base_file_field(mut p, name)? }
+        if !base_one_of(name, "hasTag hasLink inFolder hasProperty") { fail BaseBad { message: "file.$name() is not supported" } }
+        let kids: Vec<BaseExpr> = []
+        base_args(mut p, ")", mut kids)?
+        base_arity(name, kids.len(), 1, if name == "hasTag" { 64 } else { 1 })?
+        return base_make(mut p, "filecall", name, BaseValue.Null, kids)?
+    }
+    if word == "note" || word == "formula" {
+        let name = word.clone()
+        if base_take(mut p, ".") { name = base_word(mut p, "name")? }
+        else if base_take(mut p, "[") {
+            name = base_word(mut p, "text")?
+            base_need(mut p, "]")?
+        } else if word == "formula" { fail BaseBad { message: "`formula` needs a name" } }
+        if word == "formula" { return base_formula(mut p, name)? }
+        return base_make(mut p, "note", name, BaseValue.Null, [])?
+    }
+    base_make(mut p, "note", word, BaseValue.Null, [])?
+}
+
+priv fn base_unary(mut p: BaseParser) -> BaseExpr fails { BaseBad } {
+    p.depth += 1
+    if p.depth > 60 { fail BaseBad { message: "Expression is nested too deeply" } }
+    if base_peek(p, "!") || base_peek(p, "-") {
+        let op = p.tokens[p.at].text.clone()
+        p.at += 1
+        let inner = base_unary(mut p)?
+        p.depth -= 1
+        return base_make(mut p, "unary", op, BaseValue.Null, [inner])?
+    }
+    let out = base_primary(mut p)?
+    while true {
+        if base_take(mut p, "[") {
+            let index = base_binary(mut p, 1)?
+            base_need(mut p, "]")?
+            out = base_make(mut p, "index", "", BaseValue.Null, [out, index])?
+        } else if base_take(mut p, ".") {
+            let name = base_word(mut p, "name")?
+            let kids: Vec<BaseExpr> = [out]
+            if !base_take(mut p, "(") {
+                if !base_one_of(name, "length year month day") { fail BaseBad { message: "Field .$name is not supported" } }
+                out = base_make(mut p, "field", name, BaseValue.Null, kids)?
+                continue
+            }
+            base_args(mut p, ")", mut kids)?
+            let given = kids.len() - 1
+            if base_one_of(name, "isEmpty isTruthy toString lower trim abs ceil floor unique") { base_arity(name, given, 0, 0)? }
+            else if base_one_of(name, "contains startsWith endsWith join toFixed") { base_arity(name, given, 1, 1)? }
+            else if base_one_of(name, "containsAll containsAny") { base_arity(name, given, 1, 64)? }
+            else if name == "round" { base_arity(name, given, 0, 1)? }
+            else if name == "replace" { base_arity(name, given, 2, 2)? }
+            else { fail BaseBad { message: "Function .$name() is not supported" } }
+            out = base_make(mut p, "method", name, BaseValue.Null, kids)?
+        } else { break }
+    }
+    p.depth -= 1
+    out
+}
+
+priv fn base_level(op: str) -> u64 {
+    if op == "||" { 1 } else if op == "&&" { 2 } else if op == "==" || op == "!=" { 3 }
+    else if base_one_of(op, "< > <= >=") { 4 } else if op == "+" || op == "-" { 5 }
+    else if base_one_of(op, "* / %") { 6 } else { 0 }
+}
+
+priv fn base_binary(mut p: BaseParser, least: u64) -> BaseExpr fails { BaseBad } {
+    let left = base_unary(mut p)?
+    while p.tokens[p.at].kind == "op" {
+        let op = p.tokens[p.at].text.clone()
+        let level = base_level(op)
+        if level == 0 || level < least { break }
+        p.at += 1
+        let right = base_binary(mut p, level + 1)?
+        left = base_make(mut p, "binary", op, BaseValue.Null, [left, right])?
+    }
+    left
+}
+
+priv fn base_whole(mut p: BaseParser, source: str) -> BaseExpr fails { BaseBad } {
+    let out = try { base_binary(mut p, 1)? } catch { BaseBad { message } => fail BaseBad { message: if message.contains(" in: ") { message } else { "$message in: $source" } } }
+    if p.tokens[p.at].kind != "end" { fail BaseBad { message: "Unexpected ${p.tokens[p.at].text} in: $source" } }
+    out
+}
+
+priv fn base_parser(source: str, formulas: Vec<(str, str)>) -> BaseParser fails { BaseBad } {
+    BaseParser { tokens: base_tokens(source)?, at: 0, formulas: formulas.clone(), stack: [], nodes: 0, depth: 0 }
+}
+
+priv fn base_expression(source: str, formulas: Vec<(str, str)>) -> BaseExpr fails { BaseBad } {
+    let p = base_parser(source, formulas)?
+    base_whole(mut p, source)?
+}
+
+// Column and sort entries are property ids, so names may hold spaces and hyphens.
+priv fn base_property(id: str, formulas: Vec<(str, str)>) -> BaseExpr fails { BaseBad } {
+    let p = base_parser("", formulas)?
+    if id.starts_with("file.") { return base_file_field(mut p, id[5..id.len()].clone())? }
+    if id.starts_with("formula.") { return base_formula(mut p, id[8..id.len()].clone())? }
+    let name = if id.starts_with("note.") { id[5..id.len()].clone() } else { id.clone() }
+    if name.is_empty() { fail BaseBad { message: "Property name is empty" } }
+    base_make(mut p, "note", name, BaseValue.Null, [])?
+}
+
+// Evaluation
+
+priv fn base_field(row: BaseRow, name: str) -> BaseValue {
+    for (key, value) in row.fields { if base_low(key) == base_low(name) { return value.clone() } }
+    BaseValue.Null
+}
+
+// UTC, to the second.
+priv fn base_time(seconds: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1000000000 }) }
+
+priv fn base_file(row: BaseRow, name: str) -> BaseValue {
+    if name == "name" { return base_text(row.name) }
+    if name == "basename" { return base_text(row.stem) }
+    if name == "path" { return base_text(row.path) }
+    if name == "folder" { return base_text(row.folder) }
+    if name == "ext" { return base_text(if row.path.ends_with(".base") { "base" } else { "md" }) }
+    if name == "size" { return BaseValue.Num { n: row.size.to_f64() } }
+    if name == "mtime" { return if row.modified > 0 { BaseValue.Date { text: base_time(row.modified / 1000000000) } } else { BaseValue.Null } }
+    let items: Vec<BaseValue> = []
+    if name == "tags" { for tag in row.tags { items.push(base_text(tag)) } }
+    else if name == "backlinks" { for link in row.backlinks { items.push(base_link(link)) } }
+    else { for link in row.links { items.push(base_link(link)) } }
+    BaseValue.List { items }
+}
+
+priv fn base_file_call(row: BaseRow, name: str, args: Vec<BaseValue>) -> bool {
+    for arg in args {
+        let want = if arg is BaseValue.Link { target, .. } { target.clone() } else { base_show(arg) }
+        if name == "hasProperty" { for (key, _) in row.fields { if base_low(key) == base_low(want) { return true } } }
+        if name == "hasLink" { for link in row.links { if base_same_file(link, want) { return true } } }
+        if name == "inFolder" {
+            let folder = if want.ends_with("/") { want[0..want.len() - 1].clone() } else { want.clone() }
+            if folder.is_empty() || row.folder == folder || row.folder.starts_with("$folder/") { return true }
+        }
+        if name == "hasTag" {
+            let tag = base_low(if want.starts_with("#") { want[1..want.len()].clone() } else { want.clone() })
+            for own in row.tags { if base_low(own) == tag || base_low(own).starts_with("$tag/") { return true } }
+        }
+    }
+    false
+}
+
+priv fn base_contains(value: BaseValue, want: BaseValue) -> bool {
+    if value is BaseValue.List { items } {
+        for item in items { if base_equal(item, want) { return true } }
+        return false
+    }
+    if value is BaseValue.Null || value is BaseValue.Num { .. } || value is BaseValue.Bool { .. } { return false }
+    if value is BaseValue.Link { .. } && want is BaseValue.Link { .. } { return base_equal(value, want) }
+    base_show(value).contains(base_show(want))
+}
+
+priv fn base_fixed(n: f64, digits: u64) -> str {
+    let scale = std.f64.pow(10.0, digits.to_f64())
+    let whole = std.f64.round(std.f64.abs(n) * scale)
+    if whole >= 9e15 { return "$n" }
+    let text = "${std.f64.to_u64(whole)}"
+    while text.len() <= digits { text = "0$text" }
+    let sign = if n < 0.0 && whole > 0.0 { "-" } else { "" }
+    if digits == 0 { return "$sign$text" }
+    let cut = text.len() - digits
+    "$sign${text[0..cut].clone()}.${text[cut..text.len()].clone()}"
+}
+
+priv fn base_method(name: str, value: BaseValue, args: Vec<BaseValue>) -> BaseValue fails { BaseBad } {
+    if name == "isEmpty" {
+        if value is BaseValue.Null { return base_bool(true) }
+        if value is BaseValue.Text { text } { return base_bool(text.is_empty()) }
+        if value is BaseValue.List { items } { return base_bool(items.is_empty()) }
+        return base_bool(false)
+    }
+    if name == "isTruthy" { return base_bool(base_truth(value)) }
+    if name == "toString" { return base_text(base_show(value)) }
+    if name.starts_with("contains") {
+        let hits: u64 = 0
+        for arg in args { if base_contains(value, arg) { hits += 1 } }
+        return base_bool(if name == "containsAny" { hits > 0 } else { hits == args.len() })
+    }
+    if value is BaseValue.Num { n } {
+        if name == "abs" { return BaseValue.Num { n: std.f64.abs(n) } }
+        if name == "ceil" { return BaseValue.Num { n: std.f64.ceil(n) } }
+        if name == "floor" { return BaseValue.Num { n: std.f64.floor(n) } }
+        if name == "round" || name == "toFixed" {
+            let digits: u64 = 0
+            if args.len() == 1 {
+                let BaseValue.Num { n: d } = args[0] else { fail BaseBad { message: ".$name() needs a number of digits" } }
+                if d < 0.0 || d > 12.0 { fail BaseBad { message: ".$name() supports 0 to 12 digits" } }
+                digits = std.f64.to_u64(d)
+            }
+            if name == "toFixed" { return base_text(base_fixed(n, digits)) }
+            let scale = std.f64.pow(10.0, digits.to_f64())
+            return BaseValue.Num { n: std.f64.floor(n * scale + 0.5) / scale }
+        }
+        return BaseValue.Null
+    }
+    if value is BaseValue.List { items } {
+        if name == "join" {
+            let words: Vec<str> = []
+            for item in items { words.push(base_show(item)) }
+            return base_text(std.text.join(words, base_show(args[0])))
+        }
+        if name == "unique" {
+            let out: Vec<BaseValue> = []
+            for item in items {
+                if !base_contains(BaseValue.List { items: out.clone() }, item) { out.push(item.clone()) }
+            }
+            return BaseValue.List { items: out }
+        }
+        return BaseValue.Null
+    }
+    if value is BaseValue.Text { text } {
+        if name == "startsWith" { return base_bool(text.starts_with(base_show(args[0]))) }
+        if name == "endsWith" { return base_bool(text.ends_with(base_show(args[0]))) }
+        if name == "lower" { return base_text(base_low(text)) }
+        if name == "trim" { return base_text(text.trim()) }
+        if name == "replace" {
+            let from = base_show(args[0])
+            return base_text(if from.is_empty() { text.clone() } else { text.replace(from, base_show(args[1])) })
+        }
+    }
+    BaseValue.Null
+}
+
+priv fn base_math(op: str, a: BaseValue, b: BaseValue) -> BaseValue fails { BaseBad } {
+    if op == "==" { return base_bool(base_equal(a, b)) }
+    if op == "!=" { return base_bool(!base_equal(a, b)) }
+    if base_level(op) == 4 {
+        let numbers = a is BaseValue.Num { .. } && b is BaseValue.Num { .. }
+        if !numbers && (base_rank(a) != 2 || base_rank(b) != 2 || a is BaseValue.List { .. } || b is BaseValue.List { .. }) { return base_bool(false) }
+        let order = if numbers { base_compare(a, b) } else { match std.text.cmp(base_show(a), base_show(b)) { .Less => -1, .Equal => 0, .Greater => 1 } }
+        return base_bool(if op == "<" { order < 0 } else if op == ">" { order > 0 } else if op == "<=" { order <= 0 } else { order >= 0 })
+    }
+    if a is BaseValue.Null || b is BaseValue.Null { return BaseValue.Null }
+    if a is BaseValue.Num { n: x } && b is BaseValue.Num { n: y } {
+        if (op == "/" || op == "%") && y == 0.0 { return BaseValue.Null }
+        let n = if op == "+" { x + y } else if op == "-" { x - y } else if op == "*" { x * y } else if op == "/" { x / y } else { x - y * std.f64.trunc(x / y) }
+        return if std.f64.is_finite(n) { BaseValue.Num { n } } else { BaseValue.Null }
+    }
+    if a is BaseValue.Date { .. } || (op == "-" && b is BaseValue.Date { .. }) { fail BaseBad { message: "Date arithmetic is not supported" } }
+    if op == "+" && !(a is BaseValue.List { .. }) && !(b is BaseValue.List { .. }) { return base_text("${base_show(a)}${base_show(b)}") }
+    BaseValue.Null
+}
+
+priv fn base_eval(e: BaseExpr, row: BaseRow, context: BaseRow) -> BaseValue fails { BaseBad } {
+    let op = e.op.clone()
+    if op == "value" { return e.value.clone() }
+    if op.starts_with("context") {
+        if context.path.is_empty() { fail BaseBad { message: "Choose a note for `this` with base context." } }
+        if op == "context" { return base_link(context.path) }
+        if op == "context-file" { return base_file(context, e.name) }
+        return base_field(context, e.name)
+    }
+    if op == "note" { return base_field(row, e.name) }
+    if op == "file" { return base_file(row, e.name) }
+    if op == "all" || op == "any" || op == "none" {
+        if e.kids.is_empty() { return base_bool(true) }
+        for kid in e.kids {
+            let hit = base_truth(base_eval(kid, row, context)?)
+            if op == "all" && !hit { return base_bool(false) }
+            if op != "all" && hit { return base_bool(op == "any") }
+        }
+        return base_bool(op != "any")
+    }
+    if op == "global" && e.name == "if" {
+        if base_truth(base_eval(e.kids[0], row, context)?) { return base_eval(e.kids[1], row, context)? }
+        return if e.kids.len() == 3 { base_eval(e.kids[2], row, context)? } else { BaseValue.Null }
+    }
+    if op == "binary" && (e.name == "&&" || e.name == "||") {
+        let left = base_truth(base_eval(e.kids[0], row, context)?)
+        if left == (e.name == "||") { return base_bool(left) }
+        return base_bool(base_truth(base_eval(e.kids[1], row, context)?))
+    }
+    let args: Vec<BaseValue> = []
+    for kid in e.kids { args.push(base_eval(kid, row, context)?) }
+    if op == "list" { return BaseValue.List { items: args } }
+    if op == "binary" { return base_math(e.name, args[0], args[1])? }
+    if op == "filecall" { return base_bool(base_file_call(row, e.name, args)) }
+    if op == "unary" {
+        if e.name == "!" { return base_bool(!base_truth(args[0])) }
+        return if args[0] is BaseValue.Num { n } { BaseValue.Num { n: -n } } else { BaseValue.Null }
+    }
+    if op == "index" {
+        let BaseValue.List { items } = args[0] else { return BaseValue.Null }
+        let BaseValue.Num { n } = args[1] else { return BaseValue.Null }
+        if n < 0.0 || n >= items.len().to_f64() || std.f64.trunc(n) != n { return BaseValue.Null }
+        return items[std.f64.to_u64(n)].clone()
+    }
+    if op == "field" {
+        if e.name == "length" {
+            if args[0] is BaseValue.List { items } { return BaseValue.Num { n: items.len().to_f64() } }
+            if args[0] is BaseValue.Text { text } {
+                let count: u64 = 0
+                for _ in text.chars() { count += 1 }
+                return BaseValue.Num { n: count.to_f64() }
+            }
+            return BaseValue.Null
+        }
+        let BaseValue.Date { text } = args[0] else { return BaseValue.Null }
+        let part = if e.name == "year" { text[0..4].clone() } else if e.name == "month" { text[5..7].clone() } else { text[8..10].clone() }
+        return BaseValue.Num { n: base_number(part) ?? 0.0 }
+    }
+    if op == "method" {
+        let rest = args.slice(1, args.len())
+        if e.kids[0].op == "file" && e.kids[0].name == "tags" {
+            for i in 0..rest.len() {
+                let tag = base_show(rest[i])
+                if tag.starts_with("#") { rest[i] = base_text(tag[1..tag.len()].clone()) }
+            }
+        }
+        return base_method(e.name, args[0], rest)?
+    }
+    if e.name == "list" { return if args[0] is BaseValue.List { .. } { args[0].clone() } else { BaseValue.List { items: [args[0].clone()] } } }
+    if e.name == "link" {
+        let BaseValue.Link { target, shown } = (if args[0] is BaseValue.Link { .. } { args[0].clone() } else { base_link(base_show(args[0])) }) else { return BaseValue.Null }
+        return BaseValue.Link { target, shown: if args.len() == 2 { base_show(args[1]) } else { shown } }
+    }
+    if e.name == "date" {
+        if args[0] is BaseValue.Null { return BaseValue.Null }
+        let text = base_show(args[0])
+        if !base_is_date(text) { return BaseValue.Null }
+        return BaseValue.Date { text: text.replace(" ", "T") }
+    }
+    if e.name == "number" {
+        if args[0] is BaseValue.Num { .. } { return args[0].clone() }
+        if args[0] is BaseValue.Bool { on } { return BaseValue.Num { n: if on { 1.0 } else { 0.0 } } }
+        return if base_number(base_show(args[0]).trim()) is .Some(n) { BaseValue.Num { n } } else { BaseValue.Null }
+    }
+    let best: Option<f64> = .None
+    for arg in args {
+        let BaseValue.Num { n } = arg else { continue }
+        if best is .Some(old) { if (e.name == "min") == (old <= n) { continue } }
+        best = .Some(n)
+    }
+    if best is .Some(n) { BaseValue.Num { n } } else { BaseValue.Null }
+}
+
+// Tables
+
+priv fn base_tag(word: str) -> str {
+    let text = if word.starts_with("#") { word[1..word.len()].clone() } else { word.clone() }
+    let end: u64 = 0
+    let named = false
+    while end < text.len() {
+        let b = text.byte(end)
+        let digit = b >= 48 && b <= 57
+        if !digit && !base_letter(b) && b != 45 && b != 47 { break }
+        if !digit { named = true }
+        end += 1
+    }
+    if named { text[0..end].clone() } else { "" }
+}
+
+priv fn base_row(note: Note) -> BaseRow {
+    let fields: Vec<(str, BaseValue)> = []
+    let tags: Vec<str> = []
+    let lines = base_unmark(note.text).split("\n")
+    let entries: Vec<BaseEntry> = try { base_entries(lines, base_close(lines)?)? } catch { BaseBad { .. } => [] }
+    for entry in entries {
+        let value = base_text(base_raw(lines, entry))
+        if entry.value is .Some(yaml) { if !(yaml is BaseYaml.Map { .. }) { value = base_value(yaml) } }
+        if base_one_of(base_low(entry.key), "tags tag") {
+            for word in base_show(value).replace(",", " ").split(" ") {
+                let tag = base_tag(word)
+                if !tag.is_empty() && !tags.contains(tag) { tags.push(tag) }
+            }
+        }
+        fields.push((entry.key.clone(), value))
+    }
+    for word in note.tags {
+        let tag = base_tag(word)
+        if !tag.is_empty() && !tags.contains(tag) { tags.push(tag) }
+    }
+    let parts = note.path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    let stem = if name.ends_with(".md") { name[0..name.len() - 3].clone() } else { name.clone() }
+    let folder = std.text.join(parts.slice(0, parts.len() - 1), "/")
+    BaseRow { path: note.path.clone(), name, stem, folder, size: note.text.len(), modified: note.modified, fields, tags, links: note.links.clone() }
+}
+
+priv fn base_get(yaml: BaseYaml, name: str) -> Option<BaseYaml> {
+    if yaml is BaseYaml.Map { fields } { for (key, value) in fields { if key == name { return .Some(value.clone()) } } }
+    .None
+}
+
+priv fn base_string(yaml: BaseYaml, what: str) -> str fails { BaseBad } {
+    let BaseYaml.Text { value, .. } = yaml else { fail BaseBad { message: "$what must be text" } }
+    value.clone()
+}
+
+// A missing or empty section reads as an empty list.
+priv fn base_items(yaml: Option<BaseYaml>, what: str) -> Vec<BaseYaml> fails { BaseBad } {
+    let .Some(found) = yaml else { return [] }
+    if found is BaseYaml.List { items } { return items.clone() }
+    if found is BaseYaml.Text { value, .. } { if value.is_empty() { return [] } }
+    fail BaseBad { message: "$what must be a list" }
+}
+
+priv fn base_fields(yaml: Option<BaseYaml>, what: str) -> Vec<(str, BaseYaml)> fails { BaseBad } {
+    let .Some(found) = yaml else { return [] }
+    if found is BaseYaml.Map { fields } { return fields.clone() }
+    if found is BaseYaml.Text { value, .. } { if value.is_empty() { return [] } }
+    fail BaseBad { message: "$what must be a map" }
+}
+
+priv fn base_filter(yaml: BaseYaml, formulas: Vec<(str, str)>) -> BaseExpr fails { BaseBad } {
+    if yaml is BaseYaml.Text { value, .. } {
+        if value.trim().is_empty() { return BaseExpr { op: "all", name: "", value: BaseValue.Null, kids: [] } }
+        return base_expression(value, formulas)?
+    }
+    let BaseYaml.Map { fields } = yaml else { fail BaseBad { message: "Filters must be an expression or one of and, or, not" } }
+    if fields.is_empty() { return BaseExpr { op: "all", name: "", value: BaseValue.Null, kids: [] } }
+    let key = fields[0].0.clone()
+    if fields.len() != 1 || !base_one_of(key, "and or not") { fail BaseBad { message: "A filter group needs exactly one of and, or, not. Found: $key" } }
+    let kids: Vec<BaseExpr> = []
+    for item in base_items(.Some(fields[0].1.clone()), "Filter group $key")? { kids.push(base_filter(item, formulas)?) }
+    BaseExpr { op: if key == "and" { "all" } else if key == "or" { "any" } else { "none" }, name: "", value: BaseValue.Null, kids }
+}
+
+priv fn base_id(id: str) -> str { if id.starts_with("note.") { id[5..id.len()].clone() } else { id.clone() } }
+
+priv fn base_sort_item(yaml: BaseYaml) -> (str, bool) fails { BaseBad } {
+    for (key, _) in base_fields(.Some(yaml.clone()), "Sort entry")? { if !base_one_of(key, "property column direction") { fail BaseBad { message: "Unsupported sort key $key" } } }
+    // Bases saved by early Obsidian versions say `column`.
+    let property_key = if base_get(yaml, "property").is_some() { "property" } else { "column" }
+    let .Some(property) = base_get(yaml, property_key) else { fail BaseBad { message: "Sort entry needs a property" } }
+    let way = if base_get(yaml, "direction") is .Some(d) { base_string(d, "Sort direction")? } else { "ASC" }
+    if way != "ASC" && way != "DESC" { fail BaseBad { message: "Sort direction must be ASC or DESC, not $way" } }
+    (base_string(property, "Sort property")?, way == "DESC")
+}
+
+priv fn base_defaults(rows: Vec<BaseRow>) -> Vec<str> {
+    let counts: Vec<(str, u64)> = []
+    for row in rows {
+        for (key, _) in row.fields {
+            let seen = false
+            for i in 0..counts.len() {
+                if base_low(counts[i].0) == base_low(key) {
+                    counts[i].1 += 1
+                    seen = true
+                }
+            }
+            if !seen { counts.push((key.clone(), 1)) }
+        }
+    }
+    counts.sort_by(|a, b| if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { std.text.cmp(a.0, b.0) })
+    let out = ["file.name"]
+    for (key, _) in counts { if out.len() < 6 { out.push("note.$key") } }
+    out.push("file.folder")
+    out
+}
+
+priv fn base_build(notes: Vec<Note>, source: str, query: str, sort: str, desc: bool, pane: Pane) -> Table fails { BaseBad } {
+    let yaml = base_yaml(base_unmark(source))?
+    for (key, _) in base_fields(.Some(yaml.clone()), "Base file")? {
+        if !base_one_of(key, "filters formulas properties summaries views") { fail BaseBad { message: "Unsupported base section $key" } }
+    }
+    let view: BaseYaml = BaseYaml.Map { fields: [] }
+    let views = base_items(base_get(yaml, "views"), "views")?
+    let chosen = views.is_empty() && pane.view.is_empty()
+    let names: Vec<str> = []
+    for item in views {
+        let .Some(kind) = base_get(item, "type") else { fail BaseBad { message: "A view needs a type" } }
+        if base_string(kind, "View type")? != "table" { continue }
+        let label = if base_get(item, "name") is .Some(title) { base_string(title, "View name")? } else { "Notes" }
+        names.push(label.clone())
+        if chosen || (!pane.view.is_empty() && pane.view != label) { continue }
+        view = item.clone()
+        chosen = true
+    }
+    if !chosen && !pane.view.is_empty() { fail BaseBad { message: "No table view named ${pane.view}." } }
+    if !chosen { fail BaseBad { message: "This base has no table view. Other view types are not supported" } }
+    for (key, _) in base_fields(.Some(view.clone()), "View")? {
+        if !base_one_of(key, "type name filters order sort limit groupBy groupOrder columnSize rowHeight summaries") { fail BaseBad { message: "Unsupported table view setting $key" } }
+    }
+
+    let formulas: Vec<(str, str)> = []
+    for (key, value) in base_fields(base_get(yaml, "formulas"), "formulas")? { formulas.push((key.clone(), base_string(value, "Formula $key")?)) }
+    let titles: Vec<(str, str)> = []
+    for (key, value) in base_fields(base_get(yaml, "properties"), "properties")? {
+        if base_get(value, "displayName") is .Some(title) { titles.push((base_id(key), base_string(title, "displayName")?)) }
+    }
+    let filters: Vec<BaseExpr> = []
+    if base_get(yaml, "filters") is .Some(filter) { filters.push(base_filter(filter, formulas)?) }
+    if base_get(view, "filters") is .Some(filter) { filters.push(base_filter(filter, formulas)?) }
+    if !query.trim().is_empty() { filters.push(base_expression(query, formulas)?) }
+
+    let all: Vec<BaseRow> = []
+    for note in notes { all.push(base_row(note)) }
+    if source.contains("backlinks") || query.contains("backlinks") || sort.contains("backlinks") {
+        let by_name = index_paths(notes)
+        for note in notes {
+            for link in note.links {
+                let found = link_id(by_name, note.path, link, all.len())
+                if found < all.len() && !all[found].backlinks.contains(note.path) { all[found].backlinks.push(note.path.clone()) }
+            }
+        }
+    }
+    let context = base_row(parse(pane.target, ""))
+    if pane.target.ends_with(".base") {
+        context.stem = context.name[0..context.name.len() - 5].clone()
+        context.size = source.len()
+    }
+    if !pane.context.is_empty() {
+        let index = find_note(notes, pane.context)
+        if index >= all.len() { fail BaseBad { message: "Missing context note ${pane.context}." } }
+        context = all[index].clone()
+    }
+    let ids: Vec<str> = []
+    for item in base_items(base_get(view, "order"), "order")? { ids.push(base_string(item, "Column")?) }
+    if ids.is_empty() { ids = if views.is_empty() { base_defaults(all) } else { ["file.name"] } }
+    let columns: Vec<str> = []
+    let cells: Vec<BaseExpr> = []
+    for id in ids {
+        let title = if id.starts_with("formula.") { id[8..id.len()].clone() } else { base_id(id) }
+        for (key, name) in titles { if key == base_id(id) { title = name.clone() } }
+        columns.push(title)
+        cells.push(base_property(id, formulas)?)
+    }
+
+    let order: Vec<(str, bool)> = []
+    if base_get(view, "groupBy") is .Some(group) { order.push(base_sort_item(group)?) }
+    for item in base_items(base_get(view, "sort"), "sort")? { order.push(base_sort_item(item)?) }
+    if !sort.trim().is_empty() {
+        let id = sort.trim()
+        for i in 0..columns.len() {
+            if base_low(columns[i]) == base_low(sort.trim()) {
+                id = ids[i].clone()
+                break
+            }
+        }
+        order = [(id, desc)]
+    }
+    let sorters: Vec<BaseExpr> = []
+    for (id, _) in order { sorters.push(base_property(id, formulas)?) }
+
+    let groups: Vec<BaseExpr> = []
+    let shown: Vec<str> = []
+    if base_get(view, "groupOrder").is_some() {
+        let .Some(group) = base_get(view, "groupBy") else { fail BaseBad { message: "groupOrder needs groupBy" } }
+        groups.push(base_property(base_sort_item(group)?.0, formulas)?)
+        for item in base_items(base_get(view, "groupOrder"), "groupOrder")? { shown.push(base_show(base_value(item))) }
+        if sort.trim().is_empty() { order[0].1 = false }
+    }
+
+    let hits: Vec<BaseHit> = []
+    for row in all {
+        let keep = true
+        for filter in filters { if keep && !base_truth(base_eval(filter, row, context)?) { keep = false } }
+        if !keep { continue }
+        let keys: Vec<BaseValue> = []
+        for sorter in sorters { keys.push(base_eval(sorter, row, context)?) }
+        if groups.len() == 1 {
+            let name = base_show(base_eval(groups[0], row, context)?)
+            if !shown.contains(name) { continue }
+            for i in 0..shown.len() { if shown[i] == name && sort.trim().is_empty() { keys[0] = BaseValue.Num { n: i.to_f64() } } }
+        }
+        hits.push(BaseHit { row: row.clone(), keys })
+    }
+    hits.sort_by(|a, b| {
+        for i in 0..order.len() {
+            let empty = a.keys[i] is BaseValue.Null || b.keys[i] is BaseValue.Null
+            let way = base_compare(a.keys[i], b.keys[i])
+            if way == 0 { continue }
+            return if (way < 0) == (empty || !order[i].1) { .Less } else { .Greater }
+        }
+        std.text.cmp(a.row.path, b.row.path)
+    })
+    let limit = hits.len()
+    if base_get(view, "limit") is .Some(value) {
+        let text = base_string(value, "limit")?
+        let most = try { std.num.parse_u64(text)? } catch { _ => fail BaseBad { message: "limit must be a whole number, not $text" } }
+        if most < limit { limit = most }
+    }
+    let paths: Vec<str> = []
+    let rows: Vec<Vec<str>> = []
+    for i in 0..limit {
+        let line: Vec<str> = []
+        for cell in cells { line.push(base_show(base_eval(cell, hits[i].row, context)?)) }
+        paths.push(hits[i].row.path.clone())
+        rows.push(line)
+    }
+    let title = if base_get(view, "name") is .Some(name) { base_string(name, "View name")? } else { "Notes" }
+    Table { title, columns, ids, paths, rows, views: names, error: "" }
+}
+
+priv fn base_table(notes: Vec<Note>, yaml: str, query: str, sort: str, desc: bool, pane: Pane = Pane {}) -> Table {
+    try { base_build(notes, yaml, query, sort, desc, pane)? } catch {
+        BaseBad { message } => Table { title: "", columns: [], paths: [], rows: [], error: message }
+    }
+}
+
+priv fn base_sample() -> str {
+    r#"filters:
+  and:
+    - 'file.ext == "md"'
+properties:
+  file.name:
+    displayName: Name
+  note.status:
+    displayName: Status
+  note.tags:
+    displayName: Tags
+  file.folder:
+    displayName: Folder
+views:
+  - type: table
+    name: Notes
+    order:
+      - file.name
+      - status
+      - tags
+      - file.folder
+    sort:
+      - property: file.name
+        direction: ASC
+"#
+}
+
+test "properties read scalars, lists and unsupported shapes" {
+    let got = properties("---\r\ntitle: \"Sea: one\" # note\r\ntags:\r\n  - sea\r\n  - salt\r\npeople: [\"Doe, Jane\", Bo]\r\nmeta:\r\n  deep: 1\r\nempty:\r\n---\r\n# Body\r\nstatus: no\r\n")
+    assert got.len() == 5
+    assert got[0].0 == "title" && got[0].1 == "Sea: one"
+    assert got[1].1 == "sea, salt"
+    assert got[2].1 == "[\"Doe, Jane\", \"Bo\"]"
+    assert got[3].1.contains("deep: 1") && got[4].1 == ""
+    assert properties("# No frontmatter\n---\na: b\n---").is_empty()
+}
+
+test "property edits keep every unrelated byte" {
+    let head = "\r\n# keep: me\r\nmeta:\r\n  deep: {a: 1}\r\n"
+    let tail = "text: |\r\n  a: b\r\n---\r\n\r\nBody --- [[x]]"
+    let source = "---${head}status: todo  # why\r\n$tail"
+    let (ok, done) = property_edit(source, "Status", "a: b", false)
+    assert ok && done == "---${head}status: \"a: b\"  # why\r\n$tail"
+    let (gone, without) = property_edit(source, "status", "", true)
+    assert gone && without == "---$head$tail"
+    let (added, more) = property_edit(source, "due", "2026-01-02", false)
+    assert added && more == "---${head}status: todo  # why\r\n${tail.replace("---\r\n\r\n", "due: 2026-01-02\r\n---\r\n\r\n")}"
+}
+
+test "property lists round trip in their own style" {
+    let (a, block) = property_edit("---\ntags:\n- sea\n- '007'\nx: 1\n---\n", "tags", "#salt, 007", false)
+    assert a && block == "---\ntags:\n- salt\n- \"007\"\nx: 1\n---\n"
+    let (b, flow) = property_edit("---\npeople: [Bo] # crew\n---\n", "people", "[\"Doe, Jane\", \"Bo\"]", false)
+    assert b && flow == "---\npeople: [\"Doe, Jane\", Bo] # crew\n---\n"
+    assert properties(flow)[0].1 == "[\"Doe, Jane\", \"Bo\"]"
+    let (c, fresh) = property_edit("Body", "tags", "one, two", false)
+    assert c && fresh == "---\ntags:\n  - one\n  - two\n---\nBody"
+    let (d, back) = property_edit(fresh, "tags", "", true)
+    assert d && back == "Body"
+    let (e, link) = property_edit("", "up", "[[Home]]", false)
+    assert e && link == "---\nup: \"[[Home]]\"\n---\n" && properties(link)[0].1 == "[[Home]]"
+}
+
+test "property edits refuse what they cannot preserve" {
+    let bad = [
+        "---\nk:\n  deep: 1\n---\n", "---\nk: |\n  long\n---\n", "---\nk: &a 1\n---\n", "---\nk: 1\nK: 2\n---\n",
+        "---\nk:\n  - a # why\n---\n", "---\nk:\n  # why\n  - a\n---\n", "---\nk: \"open\n---\n", "---\nk: 1\n", "---\nk: one\n  two\n---\n",
+    ]
+    for text in bad {
+        let (ok, why) = property_edit(text, "k", "new", false)
+        assert !ok && !why.is_empty() && !why.contains("---\n")
+    }
+    let (missing, _) = property_edit("Body", "k", "", true)
+    assert !missing
+}
+
+priv fn base_notes() -> Vec<Note> {
+    [
+        parse("Books/Dune.md", "---\nstatus: done\nrating: 9\nprice: 12.5\ncategories: [\"[[Books]]\"]\ntags: [book/scifi]\ndue: 2026-02-01\n---\n[[Herbert]]"),
+        parse("Books/Emma.md", "---\nstatus: todo\nrating: 10\ncategories:\n  - \"[[Books]]\"\ntags: book\n---\n"),
+        parse("Trips/Åland.md", "---\nstatus: todo\nread-by: Bo\n---\nSea #sea, and [[Dune]]"),
+        parse("Loose.md", "Nothing"),
+    ]
+}
+
+test "real base files filter, title, sort and limit" {
+    let yaml = "filters:\n  or:\n    - file.hasTag(\"book\")\n    - and:\n        - file.inFolder(\"Trips\")\n        - file.hasLink(\"Dune\")\n    - not:\n        - file.hasProperty(\"status\")\n        - file.inFolder(\"Books\")\nformulas:\n  cost: 'if(price, price.toFixed(2) + \" EUR\", \"free\")'\n  double: \"(rating * 2).round()\"\nproperties:\n  note.status:\n    displayName: State\n  formula.cost:\n    displayName: \"Cost\"\nviews:\n  - type: cards\n    name: Skip\n  - type: table\n    name: \"All: notes\"\n    filters:\n      and:\n        - '!file.name.contains(\"Loose\")'\n    order: [file.name, status, formula.cost, formula.double]\n    sort:\n      - property: status\n        direction: DESC\n      - property: note.rating\n        direction: DESC\n    limit: 2\n    columnSize:\n      file.name: 255\n"
+    let t = base_table(base_notes(), yaml, "", "", false)
+    assert t.error == "" && t.title == "All: notes"
+    assert std.text.join(t.columns, "|") == "file.name|State|Cost|double"
+    assert std.text.join(t.paths, "|") == "Books/Emma.md|Trips/Åland.md"
+    assert std.text.join(t.rows[0], "|") == "Emma.md|todo|free|20"
+    let by_title = base_table(base_notes(), yaml, "", "State", false)
+    assert by_title.paths[0] == "Books/Dune.md" && by_title.rows[0][2] == "12.50 EUR"
+}
+
+test "queries use typed values and empty values sort last" {
+    let notes = base_notes()
+    let cases = [
+        ("rating > 9", "Books/Emma.md"),
+        ("note.categories.contains(link(\"Books\")) && status != \"todo\"", "Books/Dune.md"),
+        ("note[\"read-by\"] == \"Bo\" || due.year == 2025", "Trips/Åland.md"),
+        ("due >= date(\"2026-01-31\")", "Books/Dune.md"),
+        ("file.tags.contains(\"#sea\")", "Trips/Åland.md"),
+        ("categories[0] == link(\"Books\") && 2 + 2 * 4 == rating", "Books/Emma.md"),
+        ("file.folder.isEmpty()", "Loose.md"),
+        ("!list(status).containsAny(\"todo\", \"done\")", "Loose.md"),
+    ]
+    for (query, path) in cases {
+        let t = base_table(notes, "", query, "", false)
+        assert t.error == "" && std.text.join(t.paths, "|") == path
+    }
+    assert std.text.join(base_table(notes, "", "", "rating", false).paths, "|") == "Books/Dune.md|Books/Emma.md|Loose.md|Trips/Åland.md"
+    assert std.text.join(base_table(notes, "", "", "rating", true).paths, "|") == "Books/Emma.md|Books/Dune.md|Loose.md|Trips/Åland.md"
+}
+
+test "groups and modified time order rows" {
+    let yaml = "views:\n  - type: table\n    groupBy:\n      property: status\n      direction: DESC\n    groupOrder: [todo, null]\n    sort:\n      - column: file.name\n        direction: DESC\n"
+    let notes = base_notes()
+    assert std.text.join(base_table(notes, yaml, "", "", false).paths, "|") == "Trips/Åland.md|Books/Emma.md|Loose.md"
+    notes[1].modified = 1709210096000000000
+    let t = base_table(notes, "", "file.mtime >= date(\"2024-02-29\")", "", false)
+    assert t.paths.len() == 1 && t.paths[0] == "Books/Emma.md"
+    assert base_time(1709210096) == "2024-02-29T12:34:56Z"
+}
+
+test "unsupported bases explain themselves" {
+    let cases = [
+        ("views:\n  - type: cards\n", "", "no table view"),
+        ("views:\n  - type: table\n    filter: x\n", "", "setting filter"),
+        ("filters: this.file.name\n", "", "`this`"),
+        ("filters:\n  and:\n    - !file.name\n", "", "Line 3"),
+        ("filters:\n  xor: []\n", "", "and, or, not"),
+        ("formulas:\n  a: formula.b\n  b: formula.a\nfilters: formula.a\n", "", "refers to itself"),
+        ("filters: {a: 1}\n", "", "Inline YAML maps"),
+        ("", "file.ctime > 1", "file.ctime"),
+        ("", "now() > due", "now()"),
+        ("", "due + \"1d\" > due", "Date arithmetic"),
+        ("", "read-by == 1", "hyphen"),
+        ("", "status ==", "too early"),
+        ("", "status = 1", "Unsupported character"),
+        ("", "name.matches(/x/)", "Regular expressions"),
+    ]
+    for (yaml, query, want) in cases {
+        let t = base_table(base_notes(), yaml, query, "", false)
+        assert t.error.contains(want) && t.rows.is_empty()
+    }
+}
+
+test "sample and default bases work" {
+    let sample = base_table(base_notes(), base_sample(), "", "", false)
+    assert sample.error == "" && sample.rows.len() == 4
+    assert std.text.join(sample.rows[1], "|") == "Emma.md|todo|book|Books"
+    let plain = base_table(base_notes(), "", "", "", false)
+    assert plain.columns[0] == "file.name" && plain.columns[1] == "status" && plain.columns[6] == "file.folder"
+}

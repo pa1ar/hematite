@@ -1,0 +1,245 @@
+namespace hematite
+
+priv fn without(v: Vec<str>, s: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for item in v { if item != s { result.push(item.clone()) } }
+    result
+}
+priv fn positioned(v: Vec<str>, s: str, index: u64) -> Vec<str> {
+    let result: Vec<str> = []
+    for i in 0..v.len() {
+        if i == index { result.push(s.clone()) }
+        result.push(v[i].clone())
+    }
+    if index >= v.len() { result.push(s.clone()) }
+    result
+}
+priv fn dock_side(w: Workspace, tab: str) -> str {
+    if w.leftTabs.contains(tab) { "left" }
+    else if w.rightTabs.contains(tab) { "right" }
+    else if one(tab, "files navigator git") { "left" } else { "right" }
+}
+priv fn activate_tab(mut w: Workspace, tab: str, dest: str, index: u64) {
+    if dest != "left" || !w.leftTabs.contains(tab) || index != std.u64.MAX {
+        w.leftTabs = without(w.leftTabs, tab)
+        if w.leftTab == tab { w.leftTab = arg(w.leftTabs, 0) }
+        if w.hiddenLeftTab == tab { w.hiddenLeftTab = "" }
+    }
+    if dest != "right" || !w.rightTabs.contains(tab) || index != std.u64.MAX {
+        w.rightTabs = without(w.rightTabs, tab)
+        if w.rightTab == tab { w.rightTab = arg(w.rightTabs, 0) }
+        if w.hiddenRightTab == tab { w.hiddenRightTab = "" }
+    }
+    if dest == "left" {
+        if !w.leftTabs.contains(tab) { w.leftTabs = positioned(w.leftTabs, tab, index) }
+        w.leftTab = tab.clone()
+        w.hiddenLeftTab = ""
+    }
+    if dest == "right" {
+        if !w.rightTabs.contains(tab) { w.rightTabs = positioned(w.rightTabs, tab, index) }
+        w.rightTab = tab.clone()
+        w.hiddenRightTab = ""
+    }
+}
+priv fn dock(mut w: Workspace, a: Vec<str>) -> Reply {
+    let verb = arg(a, 1)
+    let tab = arg(a, 2)
+    if verb == "hide" || verb == "toggle" {
+        if !side(tab) { return no("Choose a left or right dock.") }
+        if tab == "left" {
+            if w.leftTab.is_empty() && verb == "toggle" {
+                if w.leftTabs.is_empty() { return no("Add a tab with dock show.") }
+                w.leftTab = if w.leftTabs.contains(w.hiddenLeftTab) { w.hiddenLeftTab.clone() } else { w.leftTabs[0].clone() }
+                w.hiddenLeftTab = ""
+            } else if !w.leftTab.is_empty() {
+                w.hiddenLeftTab = w.leftTab.clone()
+                w.leftTab = ""
+            }
+        } else {
+            if w.rightTab.is_empty() && verb == "toggle" {
+                if w.rightTabs.is_empty() { return no("Add a tab with dock show.") }
+                w.rightTab = if w.rightTabs.contains(w.hiddenRightTab) { w.hiddenRightTab.clone() } else { w.rightTabs[0].clone() }
+                w.hiddenRightTab = ""
+            } else if !w.rightTab.is_empty() {
+                w.hiddenRightTab = w.rightTab.clone()
+                w.rightTab = ""
+            }
+        }
+    } else {
+        if !panels().contains(tab) || !one(verb, "show move remove") { return no("Use dock show, move or remove with ${std.text.join(panels(), ", ")}.") }
+        let dest = arg(a, 3, dock_side(w, tab))
+        if !side(dest) || (verb == "move" && a.len() < 4) { return no("Choose left or right.") }
+        let at = if a.len() > 4 { std.num.parse_u64(a[4]) ?? return no("Use a zero-based tab position.") } else { std.u64.MAX }
+        activate_tab(mut w, tab, if verb == "remove" { "" } else { dest.clone() }, at)
+    }
+    yes("Dock updated", std.json.encode(w))
+}
+priv fn note_pane(m: Model, path: str) -> Pane {
+    Pane { target: path.clone(), mode: m.prefs.defaultMode.clone() }
+}
+priv fn target(m: Model, input: str, create: bool) -> (Pane, str) needs { Mac, std.sys.Fs } {
+    if input == "graph" { return (Pane { kind: "graph" }, "") }
+    if input == "base" { return (Pane { kind: "base" }, "") }
+    if input.starts_with("web:") || input.contains("://") {
+        let v = url_of(if input.starts_with("web:") { input[4..input.len()].clone() } else { input.clone() })
+        if !valid_url(v) { return (Pane {}, "Use a valid HTTP or HTTPS address.") }
+        return (Pane { kind: "web", target: v }, "")
+    }
+    if input.ends_with(".base") {
+        if !safe_file(m.space.vault, input) || !(std.sys.Fs.exists("${m.space.vault}/$input") ?? false) { return (Pane {}, "Missing Base file.") }
+        return (Pane { kind: "base", target: input.clone() }, "")
+    }
+    let path = if input.starts_with("note:") { input[5..input.len()].clone() } else { input.clone() }
+    let at = find_note(m.notes, path)
+    if at < m.notes.len() { return (note_pane(m, m.notes[at].path), "") }
+    let md = if path.ends_with(".md") { path.clone() } else { "$path.md" }
+    if create && safe_file(m.space.vault, md) { return (note_pane(m, md), "") }
+    (Pane {}, "Missing or ambiguous note: $path. Use its vault-relative path or --create.")
+}
+priv fn arrange(mut m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs } {
+    let w = m.space.clone()
+    let create = false
+    let explicit: Vec<str> = []
+    let k: u64 = 1
+    while k < a.len() {
+        if a[k] == "--create" { create = true; break }
+        k += if a[k] == "--single" { 1 } else { 2 }
+    }
+    let i: u64 = 1
+    while i < a.len() {
+        let key = a[i]
+        i += 1
+        if key == "--create" { continue }
+        if key == "--single" { w.split = false; w.active = "left"; continue }
+        if i >= a.len() { return no("Missing argument for $key") }
+        let val = a[i]
+        i += 1
+        match key {
+            "--left" | "--right" => {
+                let (p, error) = target(m, val, create)
+                if !error.is_empty() { return no(error) }
+                explicit.push(key.clone())
+                if key == "--left" { w.left = p } else { w.right = p; w.split = true }
+            }
+            "--focus" => { w.active = val.clone() }
+            "--ratio" => { w.ratio = std.num.parse_u64(val) ?? return no("Invalid ratio.") }
+            "--left-mode" => { w.left.mode = val.clone() }
+            "--right-mode" => { w.right.mode = val.clone() }
+            _ => { return no("Unknown option: $key") }
+        }
+    }
+    let bad = validate_space(w)
+    if !bad.is_empty() { return no(bad) }
+    if create {
+        let paths: Vec<str> = []
+        for which in ["left", "right"] {
+            if !explicit.contains("--$which") || (which == "right" && !w.split) { continue }
+            let p = get_pane(w, which)
+            if p.kind != "note" || p.target.is_empty() || paths.contains(p.target) || find_note(m.notes, p.target) < m.notes.len() { continue }
+            if !safe_file(w.vault, p.target) || (std.sys.Fs.exists("${w.vault}/${p.target}") ?? true) { return no("Cannot create ${p.target}.") }
+            for path in paths {
+                if p.target.starts_with("$path/") || path.starts_with("${p.target}/") { return no("A note cannot also be a directory.") }
+            }
+            paths.push(p.target.clone())
+        }
+        for path in paths {
+            let r = create_note(mut m, path, "# ${name(path)}\n\n")
+            if !r.ok { return r }
+        }
+    }
+    m.space = w
+    yes("Workspace", std.json.encode(m.space))
+}
+priv fn layout_cmd(mut m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs } {
+    let op = a[0]
+    let val = arg(a, 1)
+    if op == "workspace" { return arrange(mut m, a) }
+    if op == "dock" {
+        if one(val, "page data") && arg(a, 2) == "local-graph" { return local_graph_command(mut m, a) }
+        return dock(mut m.space, a)
+    }
+    let w = m.space.clone()
+    let dest = arg(a, 2, w.active)
+    match op {
+        "open" | "web" => {
+            let keep = op == "open" && a.len() > 2 && a[a.len() - 1] == "--keep-view"
+            if keep && a.len() == 3 { dest = w.active.clone() }
+            if !side(dest) || val.is_empty() { return no("Supply a target and optional pane: left or right.") }
+            let (p, error) = target(m, if op == "web" { "web:$val" } else { val.clone() }, false)
+            if !error.is_empty() { return no(error) }
+            if keep && p.kind == "note" {
+                let prev = get_pane(w, dest)
+                if prev.kind == "note" || (prev.kind == "graph" && prev.target == p.target) {
+                    p.mode = prev.mode.clone()
+                    p.zoom = prev.zoom
+                    if prev.target == p.target { p.page = prev.page }
+                }
+            }
+            put_pane(mut w, dest, p)
+        }
+        "mode" | "zoom" => {
+            if !side(dest) { return no("Choose left or right.") }
+            let p = get_pane(w, dest)
+            if op == "mode" {
+                if p.kind != "note" { return no("Choose a note pane first.") }
+                p.mode = val.clone()
+            } else { p.zoom = std.num.parse_u64(val) ?? return no("Specify a zoom percentage.") }
+            put_pane(mut w, dest, p)
+        }
+        "focus" => { w.active = val.clone() }
+        "swap" => {
+            if !w.split { return no("Split the workspace first.") }
+            let p = w.left.clone()
+            w.left = w.right.clone()
+            w.right = p
+            w.active = if w.active == "left" { "right" } else { "left" }
+        }
+        "split" => {
+            if !val.is_empty() {
+                let (p, error) = target(m, val, false)
+                if !error.is_empty() { return no(error) }
+                w.right = p
+            } else if w.right.target.is_empty() && w.right.kind == "note" {
+                w.right = w.left.clone()
+                if w.right.kind == "note" { w.right.mode = "reading" }
+            }
+            w.split = true
+        }
+        "close" => {
+            if !w.split { return no("Only one pane is open.") }
+            let closing = arg(a, 1, w.active)
+            if !side(closing) { return no("Choose left or right.") }
+            if closing == "left" { w.left = w.right.clone() }
+            w.right = Pane {}
+            w.split = false
+            w.active = "left"
+        }
+        "ratio" => { w.ratio = std.num.parse_u64(val) ?? return no("Specify a percentage.") }
+        "page" => { w.page = std.num.parse_u64(val) ?? return no("Specify a page number."); if w.page > 100000 { return no("Page out of range.") } }
+        "filter" => { w.filter = tail(a, 1); w.page = 0 }
+        "folder" => {
+            if !valid_path(val) { return no("Specify a folder path.") }
+            if w.folded.contains(val) { w.folded = without(w.folded, val) } else { w.folded.push(val.clone()) }
+        }
+        "order" => { w.order = val.clone() }
+        "navigator" | "search" => {
+            w.page = 0
+            let tab = if op == "search" { "files" } else { "navigator" }
+            let dest_tab = dock_side(w, tab)
+            activate_tab(mut w, tab, dest_tab, std.u64.MAX)
+            w.scope = if op == "navigator" { tail(a, 1) } else { "" }
+            w.filter = if op == "search" { tail(a, 1) } else { "" }
+        }
+        "pin" => {
+            let at = find_note(m.notes, arg(a, 1, active(w).target))
+            if at == m.notes.len() { return no("Specify a note to pin.") }
+            let path = m.notes[at].path
+            if w.pins.contains(path) { w.pins = without(w.pins, path) } else { w.pins.push(path.clone()) }
+        }
+        _ => { return no("Unknown workspace command.") }
+    }
+    let error = validate_space(w)
+    if !error.is_empty() { return no(error) }
+    m.space = w
+    yes("Workspace updated", std.json.encode(m.space))
+}

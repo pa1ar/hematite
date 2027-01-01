@@ -1,0 +1,246 @@
+namespace hematite
+
+priv fn note_command(mut m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs } {
+    let op = a[0]
+    let pane = active(m.space)
+    let current = if pane.kind == "note" { pane.target.clone() } else { "" }
+    if op == "new" || op == "daily" {
+        let path = arg(a, 1)
+        if op == "daily" {
+            let folder = m.prefs.dailyFolder
+            path = if folder.is_empty() { today() } else { "$folder/${today()}" }
+        }
+        if path.trim().is_empty() { return no("Name the note.") }
+        if !path.ends_with(".md") { path.push(".md") }
+        let i = find_note(m.notes, path)
+        if op != "daily" || i >= m.notes.len() || m.notes[i].path != path {
+            let text = if a.len() > 2 { tail(a, 2) } else { "# ${name(path)}\n\n" }
+            let created = create_note(mut m, path, text)
+            if !created.ok { return created }
+        }
+        let p = note_pane(m, path)
+        if p.mode == "reading" { p.mode = "live" }
+        let dest = m.space.active.clone()
+        put_pane(mut m.space, dest, p)
+        m.space.filter = ""
+        m.space.scope = ""
+        return yes("Opened $path", std.json.encode(path))
+    }
+    let sub = arg(a, 1)
+    let input = if op == "property" {
+        arg(a, if sub == "set" { 4 } else if sub == "remove" { 3 } else { 2 }, current)
+    } else { arg(a, 1, current) }
+    let i = find_note(m.notes, input)
+    if i == m.notes.len() { return no("No unique note for '$input'. Use a vault-relative path.") }
+    let n = m.notes[i].clone()
+    if op == "read" { return yes(n.path, std.json.encode(n.text)) }
+    if op == "links" { return yes(n.path, std.json.encode(relations(m, i))) }
+    if op == "outline" { return yes(n.path, std.json.encode(n.headings)) }
+    if op == "property" {
+        if sub == "list" || sub.is_empty() {
+            let items = Map.new<str, str>()
+            for pair in properties(n.text) { let (k, v) = pair; items.insert(k.clone(), v.clone()) }
+            return yes(n.path, std.json.encode(items))
+        }
+        if !one(sub, "set remove") || a.len() < 3 || (sub == "set" && a.len() < 4) { return no("Use property set key value [note] or property remove key [note].") }
+        let (ok, updated) = property_edit(n.text, a[2], arg(a, 3), sub == "remove")
+        if !ok { return no(updated) }
+        return write_note(mut m, n.path, updated, n.text)
+    }
+    if a.len() < 3 || a.len() > 4 || (op == "append" && a.len() > 3) { return no("Supply a note path and text. Use --stdin for multiline text.") }
+    let body = if op == "append" { "${n.text}${a[2]}" } else { a[2].clone() }
+    write_note(mut m, n.path, body, arg(a, 3, n.text))
+}
+priv fn table_for(m: Model, p: Pane) -> Table needs { std.sys.Fs } {
+    let yaml = ""
+    if !p.target.is_empty() {
+        let err = Table { title: "", columns: [], paths: [], rows: [], error: "Cannot read ${p.target}" }
+        if !safe_file(m.space.vault, p.target) || !p.target.ends_with(".base") { return err }
+        yaml = std.sys.Fs.read_text("${m.space.vault}/${p.target}") ?? return err
+    }
+    base_table(m.notes, yaml, p.query, p.sort, p.descending, p)
+}
+priv fn base_command(mut m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs } {
+    let sub = arg(a, 1, "open")
+    let p = active(m.space)
+    if sub == "list" {
+        let names = base_paths(m.space.vault)
+        return yes("Bases", std.json.encode(names))
+    }
+    if sub == "open" || sub == "new" || (sub == "rows" && (p.kind != "base" || a.len() > 2)) {
+        p = Pane { kind: "base", target: arg(a, 2) }
+    }
+    if p.kind != "base" { return no("Open a Base first.") }
+    if one(sub, "filter sort view context") { p.page = 0 }
+    if sub == "source" {
+        if p.target.is_empty() || !safe_file(m.space.vault, p.target) || !p.target.ends_with(".base") { return no("Choose a saved Base.") }
+        let path = "${m.space.vault}/${p.target}"
+        let yaml = std.sys.Fs.read_text(path) ?? return no("Cannot read ${p.target}.")
+        if a.len() == 2 { return yes(p.target, std.json.encode(yaml)) }
+        if a.len() > 3 && a[3] != yaml { return no("The Base changed on disk. Reopen it before saving.") }
+        p.query = ""
+        p.sort = ""
+        p.page = 0
+        p.view = ""
+        let checked = base_table(m.notes, a[2], "", "", false, p)
+        if !checked.error.is_empty() { return no(checked.error) }
+        if !atomic(path, a[2]) { return no("Cannot save ${p.target}.") }
+        let which = m.space.active.clone()
+        put_pane(mut m.space, which, p)
+        m.serial += 1
+        return yes("Saved Base", std.json.encode(checked))
+    }
+    if sub == "new" {
+        if p.target.is_empty() { return no("Name the Base.") }
+        if !p.target.ends_with(".base") { p.target.push(".base") }
+        let yaml = arg(a, 3, base_sample())
+        let checked = base_table(m.notes, yaml, "", "", false, p)
+        if !checked.error.is_empty() { return no(checked.error) }
+        let path = "${m.space.vault}/${p.target}"
+        if !safe_file(m.space.vault, p.target) || !mkdirs(parent(path)) || !exclusive(path, yaml) { return no("Base already exists or path is invalid.") }
+        m.created.push((p.target.clone(), yaml.clone()))
+    } else if sub == "filter" { p.query = tail(a, 2) }
+    else if sub == "view" { p.view = tail(a, 2); p.sort = ""; p.query = "" }
+    else if sub == "context" {
+        p.context = ""
+        if !arg(a, 2).is_empty() {
+            let at = find_note(m.notes, a[2])
+            if at >= m.notes.len() { return no("Choose a unique context note.") }
+            p.context = m.notes[at].path.clone()
+        }
+    }
+    else if sub == "page" { p.page = std.num.parse_u64(arg(a, 2)) ?? return no("Specify a zero-based table page.") }
+    else if sub == "sort" {
+        if !one(arg(a, 3, "asc"), "asc desc") { return no("Choose asc or desc.") }
+        p.sort = arg(a, 2)
+        p.descending = arg(a, 3) == "desc"
+    } else if !one(sub, "rows open views") { return no("Choose base new, open, rows, filter or sort.") }
+    let table = table_for(m, p)
+    if !table.error.is_empty() { return no(table.error) }
+    if sub == "views" { return yes("Table views", std.json.encode(table.views)) }
+    if sub != "rows" {
+        let which = m.space.active.clone()
+        put_pane(mut m.space, which, p)
+    }
+    yes("${table.paths.len()} rows", std.json.encode(table))
+}
+priv fn graph_command(mut m: Model, a: Vec<str>) -> Reply {
+    let inspect = arg(a, 1) == "data"
+    let off: u64 = if inspect { 2 } else { 1 }
+    let current = active(m.space)
+    let p = Pane { kind: "graph" }
+    if inspect && current.kind == "graph" && a.len() <= off { p = current.clone() }
+    else {
+        let sub = arg(a, off, "all")
+        if sub == "local" {
+            if inspect { current = get_pane(m.space, local_graph_side(m.space)) }
+            if current.target.is_empty() || !one(current.kind, "note graph") { return no("Choose a note before opening its local graph.") }
+            p.target = current.target.clone()
+            p.mode = current.mode.clone()
+            p.zoom = current.zoom
+            p.page = current.page
+        }
+        p.query = tail(a, if one(sub, "all local") { off + 1 } else { off })
+    }
+    let graph = graph_data(m, p.target, p.query)
+    if !inspect {
+        let which = m.space.active.clone()
+        put_pane(mut m.space, which, p)
+    }
+    yes("${graph.paths.len()} nodes", std.json.encode(graph))
+}
+priv fn execute(mut m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs, std.sys.Process } {
+    let op = arg(a, 0)
+    match op {
+        "custom" => yes("${m.dir}/commands.json", std.json.encode(m.custom))
+        "run" => {
+            let id = arg(a, 1)
+            let args: Vec<str> = []
+            for c in m.custom {
+                if c.id != id { continue }
+                args = expand_custom(c, rest(a, 2))
+                if args.is_empty() { return no("Expected: hematite run $id ${std.text.join(c.parameters, " ")}") }
+                break
+            }
+            if args.is_empty() { return no("Unknown custom command. Try hematite custom.") }
+            execute(mut m, args)
+        }
+        "in" => {
+            let which = arg(a, 1)
+            if !side(which) || (which == "right" && !m.space.split) || !one(arg(a, 2), "open base graph mode zoom new daily web property pin read links outline") { return no("Choose a visible pane and a pane command.") }
+            m.space.active = which
+            execute(mut m, rest(a, 2))
+        }
+        "status" => {
+            let data = "{\"profile\":${std.json.encode(m.dir)},\"notes\":${m.notes.len()},\"warning\":${std.json.encode(m.warning)},\"workspace\":${std.json.encode(m.space)},\"settings\":${std.json.encode(m.prefs)}}"
+            yes("Hematite", data)
+        }
+        "help" | "--help" | "commands" | "palette" => yes("hematite [--profile dir] [--vault dir] [--show] command [parameters]. Use --stdin as a text argument. Edit settings.json, workspace.json, commands.json or theme.css in ${m.dir}. Try --show run research Dispatch 1ar.io. Use quick and palette to list matches, panel quick and panel palette to open them.", std.json.encode(specs(tail(a, 1), m)))
+        "vault" => {
+            if a.len() == 1 { return yes(m.space.vault, std.json.encode(m.space.vault)) }
+            change_vault(mut m, a[1])
+        }
+        "move" => move_command(mut m, a)
+        "follow" | "task" => link_command(mut m, a)
+        "reload" => {
+            let root = m.space.vault.clone()
+            if !load_notes(mut m, root) { return no("Cannot read vault.") }
+            yes("Reloaded ${m.notes.len()} notes")
+        }
+        "scopes" => yes("Navigator scopes", std.json.encode(scopes(m)))
+        "list" | "quick" => paths_for(m, tail(a, 1), op == "quick", false)
+        "new" | "daily" | "write" | "append" | "read" | "links" | "outline" | "property" => note_command(mut m, a)
+        "theme" | "settings" | "set" | "css" => preferences(mut m, a)
+        "graph" => graph_command(mut m, a)
+        "base" => base_command(mut m, a)
+        "template" => template_command(mut m, a)
+        "sync" => sync_inside(m, a)
+        "plugin" => extension_command(mut m, a)
+        "git" => {
+            let root = m.space.vault.clone()
+            let (ok, message) = git_command(root, rest(a, 1))
+            if !ok { return no(message) }
+            if arg(a, 1) == "restore" && !load_notes(mut m, root) { return no("Restored file. Reload failed.") }
+            yes(message)
+        }
+        "workspace" | "dock" | "split" | "focus" | "close" | "swap" | "zoom" | "mode" | "web" | "open" | "ratio" | "order" | "pin" | "folder" | "page" | "filter" | "search" | "navigator" => {
+            if op == "web" && web_action(arg(a, 1)) { return no("Use --show to run web controls in the desktop.") }
+            let r = layout_cmd(mut m, a)
+            if r.ok && one(op, "search navigator filter") { return paths_for(m, m.space.filter, false, true) }
+            r
+        }
+        _ => {
+            if recognized(a) { return no("Use --show to run this command in the desktop.") }
+            no("Unknown command '$op'. Run hematite commands.")
+        }
+    }
+}
+priv fn run(mut m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs, std.sys.Process } {
+    if !m.warning.is_empty() && !inspection(a) { return no(m.warning) }
+    m.created.clear()
+    let before = m.space.clone()
+    let prefs = m.prefs.clone()
+    let r = execute(mut m, a)
+    let style_changed = std.json.encode(prefs) != std.json.encode(m.prefs)
+    let changed = style_changed || std.json.encode(before) != std.json.encode(m.space)
+    if changed && r.ok {
+        let written = persist(mut m)
+        if !written.ok { r = written }
+        else if style_changed { m.serial += 1 }
+    }
+    if !r.ok {
+        for pair in m.created {
+            let (path, body) = pair
+            let full = "${m.space.vault}/$path"
+            if safe_file(m.space.vault, path) && (try std.sys.Fs.read_text(full)).ok() is .Some(disk) {
+                if disk == body && (try std.sys.Fs.remove(full)).ok() is .Some(_) { continue }
+            }
+            r.message.push(" Preserved changed or inaccessible file $path.")
+        }
+        if m.space.vault != before.vault || !m.created.is_empty() { let _ = load_notes(mut m, before.vault) }
+        m.space = before
+        m.prefs = prefs
+    }
+    m.created.clear()
+    r
+}

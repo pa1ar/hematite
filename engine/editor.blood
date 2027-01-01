@@ -1,0 +1,189 @@
+namespace hematite
+
+priv fn units(s: str) -> u64 needs { Mac } { msg(ns(s), "length") }
+priv fn selection(edit: u64) -> (u64, u64) needs { Mac } {
+    let a = components(edit, "selectedRange")
+    if a.len() != 2 || a[0] < 0.0 || a[1] < 0.0 { return (0, 0) }
+    (a[0].to_u64(), a[1].to_u64())
+}
+priv fn choose_range(edit: u64, pos: u64, count: u64) needs { Mac } {
+    let _ = msg(edit, "setSelectedRange:", pos, count)
+    let _ = msg(edit, "scrollRangeToVisible:", pos, count)
+}
+priv fn heading_range(text: str, heading: str) -> (u64, u64) needs { Mac } {
+    let pos: u64 = 0
+    for line in text.split("\n") {
+        if line == heading || line.replace("#", "").trim() == heading {
+            return (pos, units(line))
+        }
+        pos += units(line) + 1
+    }
+    (0, 0)
+}
+priv struct Typeface {
+    store: u64
+    marker: u64
+    muted: u64
+    accent: u64
+    bold: u64
+    code: u64
+    clear: u64
+    highlight: u64
+    highlightInk: u64
+    italic: u64
+}
+priv fn syntax(f: Typeface, at: u64, count: u64, reveal: bool) needs { Mac } {
+    if !reveal { attr(f.store, "NSFont", f.marker, at, count) }
+    attr(f.store, "NSColor", if reveal { f.muted } else { f.clear }, at, count)
+}
+// Inside a highlight the usual link color can match the background. Keep
+// the highlight's ink and underline just the part of the link it covers.
+priv fn link_span(f: Typeface, highlights: Vec<(u64, u64)>, at: u64, length: u64) needs { Mac } {
+    attr(f.store, "NSColor", f.accent, at, length)
+    for (start, end) in highlights {
+        if start >= at + length { break }
+        let a = std.num.max(start, at)
+        let b = std.num.min(end, at + length)
+        if b <= a { continue }
+        attr(f.store, "NSColor", f.highlightInk, a, b - a)
+        attr(f.store, "NSUnderline", msg(cls("NSNumber"), "numberWithInt:", 1), a, b - a)
+    }
+}
+priv fn inline_spans(f: Typeface, line: str, pos: u64, reveal: bool) needs { Mac } {
+    let highlights: Vec<(u64, u64)> = []
+    for mark in ["==", "[[", "**", "`", "~~"] {
+        let start: u64 = 0
+        let close = if mark == "[[" { "]]" } else { mark.clone() }
+        while start < line.len() {
+            let a = line.find_from(mark, start) ?? break
+            let b = line.find_from(close, a + mark.len()) ?? break
+            let off = pos + units(line[0..a].clone())
+            let length = units(line[a..b].clone())
+            if mark == "[[" {
+                link_span(f, highlights, off, length)
+                if !reveal && line[a..b].clone().contains("|") {
+                    let k = line.find_from("|", a) ?? b
+                    syntax(f, off, units(line[a..k + 1].clone()), false)
+                }
+            } else if mark == "**" { attr(f.store, "NSFont", f.bold, off, length) }
+            else if mark == "`" { attr(f.store, "NSFont", f.code, off, length) }
+            else if mark == "==" {
+                attr(f.store, "NSBackgroundColor", f.highlight, off + 2, length - 2)
+                if f.highlightInk != 0 {
+                    attr(f.store, "NSColor", f.highlightInk, off + 2, length - 2)
+                    highlights.push((off + 2, off + length))
+                }
+            } else { attr(f.store, "NSStrikethrough", msg(cls("NSNumber"), "numberWithInt:", 1), off, length) }
+            syntax(f, off, mark.len(), reveal)
+            syntax(f, off + length, close.len(), reveal)
+            start = b + close.len()
+        }
+    }
+    let at: u64 = 0
+    while at < line.len() {
+        let a = line.find_from("[", at) ?? break
+        if a + 1 < line.len() && line.byte(a + 1) == 91 { at = (line.find_from("]]", a + 2) ?? break) + 2; continue }
+        let middle = line.find_from("](", a + 1) ?? break
+        let end = line.find_from(")", middle + 2) ?? break
+        let off = pos + units(line[0..a].clone())
+        let title = units(line[a..middle].clone())
+        link_span(f, highlights, off + 1, title - 1)
+        syntax(f, off, 1, reveal)
+        syntax(f, off + title, units(line[middle..end + 1].clone()), reveal)
+        at = end + 1
+    }
+    for mark in ["*", "_"] {
+        at = 0
+        while at < line.len() {
+            let a = line.find_from(mark, at) ?? break
+            if a + 1 >= line.len() { break }
+            if line.byte(a + 1) == line.byte(a) { at = a + 2; continue }
+            if line.byte(a + 1) == 32 || (a > 0 && line.byte(a - 1) != 32) { at = a + 1; continue }
+            let b = line.find_from(mark, a + 1) ?? break
+            if b + 1 < line.len() && line.byte(b + 1) == line.byte(b) { at = b + 2; continue }
+            let off = pos + units(line[0..a].clone())
+            let len = units(line[a..b].clone())
+            attr(f.store, "NSFont", f.italic, off, len)
+            syntax(f, off, 1, reveal)
+            syntax(f, off + len, 1, reveal)
+            at = b + 1
+        }
+    }
+}
+// A pane keeps its NSTextView across theme changes. Restore AppKit's dynamic
+// selection colors when a theme leaves them unspecified.
+priv fn style_selection(edit: u64, t: Theme) needs { Mac } {
+    let back = if t.textSelection.is_empty() { msg(cls("NSColor"), "selectedTextBackgroundColor") } else { hex(t.textSelection) }
+    let ink = if t.textOnSelection.is_empty() { msg(cls("NSColor"), "selectedTextColor") } else { hex(t.textOnSelection) }
+    let attrs = msg(cls("NSMutableDictionary"), "dictionary")
+    let _ = msg(attrs, "setObject:forKey:", back, ns("NSBackgroundColor"))
+    let _ = msg(attrs, "setObject:forKey:", ink, ns("NSColor"))
+    set(edit, "setSelectedTextAttributes:", attrs)
+    set(edit, "setInsertionPointColor:", hex(t.accent))
+}
+priv fn decorate(edit: u64, text: str, p: Pane, t: Theme) needs { Mac } {
+    let store = msg(edit, "textStorage")
+    let n = msg(store, "length")
+    let size = t.size.to_f64() * p.zoom.to_f64() / 100.0
+    let mono = font(size * 0.91, false, "Menlo")
+    let normal = if p.mode == "source" { mono } else { font(size, false, t.family) }
+    set(edit, "setEditable:", if p.mode == "reading" { 0 } else { 1 })
+    if n == 0 { set(edit, "setFont:", normal); set(edit, "setTextColor:", hex(t.ink)); return }
+    let (cursor, _) = selection(edit)
+    let _ = msg(store, "beginEditing")
+    let _ = msg(store, "setAttributes:range:", msg(cls("NSDictionary"), "dictionary"), 0, n)
+    attr(store, "NSFont", normal, 0, n)
+    attr(store, "NSColor", hex(t.ink), 0, n)
+    let paragraph = msg(cls("NSMutableParagraphStyle"), "new")
+    real(paragraph, "setLineSpacing:", t.spacing.to_f64())
+    attr(store, "NSParagraphStyle", paragraph, 0, n)
+    release(paragraph)
+    if p.mode != "source" {
+        let f = Typeface {
+            store, marker: font(0.01), muted: hex(t.muted), accent: hex(t.link),
+            bold: font(size, true), code: mono, highlight: hex(t.highlight),
+            highlightInk: if t.highlightInk.is_empty() { 0 } else { hex(t.highlightInk) },
+            italic: font(size, false, "HelveticaNeue-Italic"), clear: msg(cls("NSColor"), "clearColor")
+        }
+        let pos: u64 = 0
+        let fenced = false
+        let front = text.starts_with("---\n") && text.contains("\n---")
+        for line in text.split("\n") {
+            let length = units(line)
+            if pos + length > n { break }
+            let reveal = p.mode == "live" && cursor >= pos && cursor <= pos + length
+            if line.starts_with("```") { fenced = !fenced }
+            if front || fenced || line.starts_with("```") {
+                attr(store, "NSFont", mono, pos, length)
+                attr(store, "NSColor", f.muted, pos, length)
+                if front && p.mode == "reading" {
+                    let hidden = msg(cls("NSMutableParagraphStyle"), "new")
+                    real(hidden, "setMaximumLineHeight:", 0.1)
+                    let count = std.num.min(length + 1, n - pos)
+                    attr(store, "NSParagraphStyle", hidden, pos, count)
+                    syntax(f, pos, count, false)
+                    release(hidden)
+                }
+                if front && pos > 0 && line.trim() == "---" { front = false }
+            } else {
+                if line.starts_with("#") && line.contains(" ") && line.split(" ")[0].replace("#", "").is_empty() {
+                    let k = line.split(" ")[0].len()
+                    let title = if k == 1 { font(t.titleSize.to_f64() * p.zoom.to_f64() / 100.0, true, t.titleFamily) }
+                        else { font(size + (if k == 2 { 5.0 } else { 2.0 }), true) }
+                    attr(store, "NSFont", title, pos, length)
+                    attr(store, "NSColor", hex(t.heading), pos, length)
+                    syntax(f, pos, k + 1, reveal)
+                } else if line.starts_with("> ") {
+                    attr(store, "NSColor", hex(t.quote), pos, length)
+                    attr(store, "NSFont", font(size + 1.0, false, "Georgia-Italic"), pos, length)
+                    syntax(f, pos, 2, reveal)
+                } else if line.starts_with("#") || line.starts_with("- [x]") {
+                    attr(store, "NSColor", f.muted, pos, length)
+                }
+                inline_spans(f, line, pos, reveal)
+            }
+            pos += length + 1
+        }
+    }
+    let _ = msg(store, "endEditing")
+}

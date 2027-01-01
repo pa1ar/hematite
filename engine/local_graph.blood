@@ -1,0 +1,191 @@
+namespace hematite
+
+// Favor short edges between neighbors so clusters stay together.
+priv fn chord_cost(pts: Vec<Point>, g: Graph) -> f64 {
+    let cost: f64 = 0.0
+    // Reserve the widest positions for long titles.
+    for i in 1..pts.len() {
+        if std.f64.abs(pts[i].x) > 0.01 { cost += std.num.max(0.0, name(g.paths[i]).len().to_f64() - 12.0) }
+    }
+    for edge in g.edges {
+        if edge.source == 0 || edge.target == 0 { continue }
+        let a = pts[edge.source]
+        let b = pts[edge.target]
+        cost += (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)
+    }
+    cost
+}
+
+// Two arcs keep the hub clear. Each pair of labels has separate columns.
+priv fn local_points(g: Graph, w: f64, h: f64) -> Vec<Point> {
+    let count = g.paths.len() - 1
+    let cx = (w * 0.5).floor()
+    let cy = (h * 0.5).floor()
+    let pts: Vec<Point> = [Point { x: 0.0, y: 0.0 }]
+    let upper = (count + 1) / 2
+    for i in 0..count {
+        let above = i < upper
+        let slot = if above { i } else { i - upper }
+        let size = if above { upper } else { count - upper }
+        let angle = (slot.to_f64() + 0.5) * 3.14159265 / size.to_f64()
+        pts.push(Point { x: 0.0 - angle.cos(), y: if above { angle.sin() } else { 0.0 - angle.sin() } })
+    }
+    // Choose the order on a unit circle so resizing never swaps neighbors.
+    let cost = chord_cost(pts, g)
+    for i in 1..pts.len() {
+        if cost == 0.0 { break }
+        for j in i + 1..pts.len() {
+            let a = pts[i]
+            pts[i] = pts[j]
+            pts[j] = a
+            let candidate = chord_cost(pts, g)
+            if candidate + 0.001 < cost { cost = candidate }
+            else { pts[j] = pts[i]; pts[i] = a }
+        }
+    }
+    for i in 0..pts.len() {
+        pts[i].x = (cx + (cx - 30.0) * pts[i].x).round()
+        pts[i].y = (cy + (cy - 33.0) * pts[i].y).round()
+    }
+    if count == 1 { pts[0].y = (h * 0.32).floor() }
+    pts
+}
+
+// Bend chords away from the outer labels and the hub. The two middle
+// control points of the cubic coincide at the inside of the bend.
+priv fn local_chord(stroke: u64, a: Point, b: Point, hub: Point) needs { Mac } {
+    let c = Point { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }
+    if a.y != b.y && (a.y - hub.y) * (b.y - hub.y) > 0.0 {
+        let upper = a.y > hub.y
+        let tip = if (a.y > b.y) == upper { a } else { b }
+        let side = if (a.y > b.y) == upper { b } else { a }
+        let opposite = (tip.x - hub.x) * (side.x - hub.x) < 0.0
+        let bend = if opposite { 0.5 } else if tip.x == hub.x { 0.32 } else { -0.16 }
+        c.x = tip.x + (side.x - tip.x) * bend
+        c.y = side.y + (if upper { -3.0 } else { 3.0 })
+    } else if std.f64.abs(c.x - hub.x) < 24.0 && std.f64.abs(c.y - hub.y) < 24.0 {
+        c.x = hub.x + (if c.x < hub.x { -54.0 } else { 54.0 })
+    } else { real(stroke, "lineToPoint:", b.x, b.y); return }
+    for i in 1..17 {
+        let t = i.to_f64() / 16.0
+        let u = 1.0 - t
+        let x = u * u * u * a.x + 3.0 * u * t * c.x + t * t * t * b.x
+        let y = u * u * u * a.y + 3.0 * u * t * c.y + t * t * t * b.y
+        real(stroke, "lineToPoint:", x, y)
+    }
+}
+
+priv fn local_title(g: Graph, path: str) -> str {
+    let title = name(path)
+    if !parent(path).is_empty() {
+        for other in g.paths {
+            if other != path && name(other) == title { return "$title  /  ${parent(path)}" }
+        }
+    }
+    title
+}
+
+priv fn local_diagram(mut d: Shell, t: Theme, panel: u64, g: Graph, which: str, w: f64, h: f64) needs { Mac } {
+    let pts = local_points(g, w, h)
+    if pts.len() > 1 { lines_view(panel, pts, g, t, w, h, true) }
+    for i in 0..pts.len() {
+        let p = pts[i]
+        let path = g.paths[i]
+        let hub = i == 0
+        let radius: f64 = if hub { 10.0 } else { 5.0 }
+        let halo: f64 = if hub { 16.0 } else { 8.0 }
+        rounded(rect(panel, p.x - halo, p.y - halo, halo * 2.0, halo * 2.0, if hub { t.selected } else { t.side }), halo)
+        rounded(rect(panel, p.x - radius, p.y - radius, radius * 2.0, radius * 2.0, if hub { t.accent } else { t.ink }), radius)
+        if hub {
+            let _ = hit(mut d, panel, p.x - halo, p.y - halo, halo * 2.0, halo * 2.0, path, ["focus", which.clone()])
+            continue
+        }
+        let above = p.y > pts[0].y
+        let y = if above { p.y + 8.0 } else { p.y - halo - 21.0 }
+        let outer = std.f64.abs(p.x - pts[0].x) > (pts[0].x - 30.0) * 0.82
+        let inset = if outer { 0.0 } else { 6.0 }
+        let left = if p.x > pts[0].x { pts[0].x + 1.0 } else { inset }
+        let right = if p.x < pts[0].x { pts[0].x - 1.0 } else { w - inset }
+        let room = right - left
+        let text = label(panel, local_title(g, path), 0.0, y, room, 12.0, t.ink)
+        set(text, "setAlignment:", 1)
+        let shadow = msg(cls("NSShadow"), "new")
+        real(shadow, "setShadowOffset:", 0.0, 0.0)
+        real(shadow, "setShadowBlurRadius:", 1.5)
+        set(shadow, "setShadowColor:", hex(t.side))
+        set(text, "setShadow:", shadow)
+        release(shadow)
+        let _ = msg(text, "sizeToFit")
+        let frame = components(text, "frame")
+        let width = if frame.len() == 4 { clamp(frame[2] + 13.0, 32.0, room) } else { room }
+        let x = clamp(p.x - width * 0.5, left, right - width).floor()
+        box(text, x, y, width, 21.0)
+        let _ = hit(mut d, panel, x, if above { p.y - halo } else { y }, width, 2.0 * halo + 21.0, path, ["open", path.clone(), which.clone(), "--keep-view"])
+    }
+}
+
+priv fn local_rows(mut d: Shell, t: Theme, panel: u64, page: LocalGraphPage, which: str, w: f64, h: f64) needs { Mac } {
+    let g = page.graph
+    let _ = rect(panel, 16.0, h, w - 32.0, 1.0, t.rule)
+    if page.pages > 1 {
+        let first = page.page * LOCAL_PAGE_SIZE + 1
+        let last = first + g.paths.len() - 2
+        let _ = label(panel, "$first–$last of ${page.total}", 15.0, h - 36.0, w - 92.0, 13.0, t.heading, true)
+        if page.page > 0 {
+            let _ = icon(mut d, panel, t, w - 74.0, h - 39.0, "chevron.left", "Previous graph page", ["dock", "page", "local-graph", "${page.page - 1}"])
+        }
+        if page.page + 1 < page.pages {
+            let _ = icon(mut d, panel, t, w - 42.0, h - 39.0, "chevron.right", "Next graph page", ["dock", "page", "local-graph", "${page.page + 1}"])
+        }
+    } else {
+        let _ = label(panel, "Linked notes", 15.0, h - 36.0, w - 62.0, 14.0, t.heading, true)
+        let _ = label(panel, "${page.total}", w - 36.0, h - 36.0, 32.0, 12.0, t.muted)
+    }
+    let height = h - 47.0
+    let y = std.num.max(height, (g.paths.len() - 1).to_f64() * 34.0 + 8.0)
+    let doc = scrolled(panel, 0.0, 0.0, w, height, y)
+    for i in 1..g.paths.len() {
+        let path = g.paths[i]
+        let incoming = false
+        let outgoing = false
+        for e in g.edges {
+            if e.source == i && e.target == 0 { incoming = true }
+            if e.source == 0 && e.target == i { outgoing = true }
+        }
+        let both = incoming && outgoing
+        let glyph = if both { "arrow.left.arrow.right" } else if incoming { "arrow.down.left" } else { "arrow.up.right" }
+        let relation = if both { "Linked both ways" } else if incoming { "Backlink" } else { "Outgoing link" }
+        y -= 34.0
+        let row = dock_row(mut d, doc, t, 14.0, y, w - 26.0, glyph, local_title(g, path), ["open", path.clone(), which.clone(), "--keep-view"])
+        set(row, "setToolTip:", ns("$path\n$relation"))
+        set(row, "setAccessibilityLabel:", ns("$relation, $path"))
+    }
+}
+
+priv fn draw_local_graph(mut d: Shell, m: Model, t: Theme, panel: u64, w: f64, h: f64) needs { Mac } {
+    let page = local_graph_page(m)
+    let _ = label(panel, "Local graph", 15.0, h - 79.0, w - 60.0, 15.0, t.heading, true)
+    if page.graph.paths.is_empty() {
+        let p = active(m.space)
+        let _ = label(panel, "Focus a note to see its links.", 15.0, h - 118.0, w - 28.0, 13.0, t.muted)
+        if p.kind == "graph" && !p.target.is_empty() && find_note(m.notes, p.target) < m.notes.len() {
+            let _ = action(mut d, panel, t, 12.0, h - 158.0, w - 24.0, "Return to ${name(p.target)}", ["open", p.target.clone(), m.space.active.clone(), "--keep-view"], true)
+        } else {
+            let _ = action(mut d, panel, t, 12.0, h - 158.0, w - 24.0, "Quick switcher", ["panel", "quick"], true)
+        }
+        return
+    }
+    let which = page.pane
+    let p = get_pane(m.space, which)
+    let _ = icon(mut d, panel, t, w - 43.0, h - 82.0, "arrow.up.left.and.arrow.down.right", "Open local graph in editor pane", ["in", which.clone(), "graph", "local"])
+    let title = label(panel, local_title(page.graph, p.target), 15.0, h - 104.0, w - 30.0, 13.0, t.accent, true)
+    set(title, "setToolTip:", ns(p.target))
+    let height = std.num.min(h * 0.40, if page.total < 2 { 208.0 } else { 340.0 }).floor()
+    let y = h - 118.0 - height
+    let canvas = view(panel, "NSView", 0.0, y, w, height)
+    local_diagram(mut d, t, canvas, page.graph, which, w, height)
+    if page.total == 0 {
+        let empty = label(panel, "No linked notes yet", 12.0, y, w - 24.0, 13.0, t.muted)
+        set(empty, "setAlignment:", 1)
+    } else { local_rows(mut d, t, panel, page, which, w, y - 16.0) }
+}

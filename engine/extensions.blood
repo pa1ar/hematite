@@ -1,0 +1,209 @@
+namespace hematite
+
+// Optional compatibility test. Verify the bytes actually evaluated, on every
+// request. No vault discovery, path-based imports, native exports or JS shims.
+priv const SORT_PAYLOAD: str = "7f2c18028dc325b5d41c425bd91a3be350a00ca907f7988a8f6d50aa75f1ad8e"
+priv fn sort_specs() -> Vec<Spec> {
+    [
+        spec("plugin run sort-alphabetically", "Sort alphabetically"),
+        spec("plugin run sort-alphabetically-with-checkboxes", "Sort alphabetically with checkboxes"),
+        spec("plugin run sort-length", "Sort by length of line"),
+        spec("plugin run permute-reverse", "Reverse lines"),
+        spec("plugin run permute-shuffle", "Shuffle lines"),
+        spec("plugin run permute-unique", "Remove duplicate lines"),
+    ]
+}
+priv fn verified_source(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return ""
+    if !(st.kind is .File) || st.len != 6556 { return "" }
+    let body = std.sys.Fs.read_text(path) ?? return ""
+    if std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(body))) != SORT_PAYLOAD { return "" }
+    body
+}
+
+priv fn js_get(obj: u64, property: str) -> u64 needs { Mac } {
+    msg(obj, "objectForKeyedSubscript:", ns(property))
+}
+priv fn js_store(obj: u64, key: str, value: u64) needs { Mac } {
+    let _ = msg(obj, "setObject:forKeyedSubscript:", value, ns(key))
+}
+priv fn js_invoke(obj: u64, method: str, args: Vec<u64>) -> u64 needs { Mac } {
+    let list = msg(cls("NSMutableArray"), "array")
+    for a in args { if a != 0 { set(list, "addObject:", a) } }
+    msg(obj, "invokeMethod:withArguments:", ns(method), list)
+}
+priv fn js_object(ctx: u64) -> u64 needs { Mac } {
+    msg(cls("JSValue"), "valueWithNewObjectInContext:", ctx)
+}
+priv fn js_array(ctx: u64) -> u64 needs { Mac } {
+    msg(cls("JSValue"), "valueWithNewArrayInContext:", ctx)
+}
+priv fn js_count(array: u64) -> u64 needs { Mac } { msg(js_get(array, "length"), "toUInt32") }
+priv fn js_index(array: u64, i: u64) -> u64 needs { Mac } { msg(array, "objectAtIndexedSubscript:", i) }
+priv fn js_method(obj: u64, key: str) -> u64 needs { Mac } {
+    js_invoke(js_get(obj, key), "bind", [obj])
+}
+priv fn js_return(ctx: u64, value: u64) -> u64 needs { Mac } {
+    let js = msg(cls("JSValue"), "valueWithObject:inContext:", value, ctx)
+    js_method(js, "valueOf")
+}
+priv fn js_session(source: str, body: str, command: str) -> (bool, str) needs { Mac } {
+    if cls("JSContext") == 0 {
+        let _ = msg(msg(cls("NSBundle"), "bundleWithPath:", ns("/System/Library/Frameworks/JavaScriptCore.framework")), "load")
+    }
+    let ctx = msg(msg(cls("JSContext"), "new"), "autorelease")
+    if ctx == 0 { return (false, "JavaScriptCore unavailable.") }
+    let empty = msg(cls("NSArray"), "array")
+    let module = js_object(ctx)
+    let obsidian = js_object(ctx)
+    let navigator = js_object(ctx)
+    js_store(navigator, "language", ns("en"))
+    js_store(ctx, "navigator", navigator)
+    js_store(ctx, "module", module)
+    js_store(obsidian, "Plugin", js_get(ctx, "Object"))
+    js_store(obsidian, "MarkdownView", js_get(ctx, "Object"))
+    let imports = msg(js_get(ctx, "Map"), "constructWithArguments:", empty)
+    let _ = js_invoke(imports, "set", [ns("obsidian"), obsidian])
+    js_store(ctx, "require", js_method(imports, "get"))
+    let _ = msg(ctx, "evaluateScript:", ns(source))
+    if msg(ctx, "exception") != 0 { return (false, "Plugin failed to load.") }
+    let constructor = js_get(js_get(module, "exports"), "default")
+    let plugin = msg(constructor, "constructWithArguments:", empty)
+    if plugin == 0 || msg(ctx, "exception") != 0 { return (false, "Invalid plugin constructor.") }
+
+    // Only the chosen text is visible to the plugin. All functions are bound
+    // JavaScriptCore built-ins. Capture addCommand and the replacement arguments
+    // in plain arrays, validate the result, and let the usual note writer save.
+    let commands = js_array(ctx)
+    let edits = js_array(ctx)
+    let lines = js_array(ctx)
+    for line in body.split("\n") { let _ = js_invoke(lines, "push", [ns(line)]) }
+    let pos = js_object(ctx)
+    js_store(pos, "line", msg(cls("NSNumber"), "numberWithInt:", 0))
+    let editor = js_object(ctx)
+    js_store(editor, "getValue", js_return(ctx, ns(body)))
+    js_store(editor, "getCursor", js_method(pos, "valueOf"))
+    js_store(editor, "getLine", js_method(lines, "at"))
+    js_store(editor, "lastLine", js_return(ctx, msg(cls("NSNumber"), "numberWithUnsignedLongLong:", js_count(lines) - 1)))
+    js_store(editor, "replaceRange", js_method(edits, "push"))
+    js_store(editor, "setValue", js_method(edits, "push"))
+    let view = js_object(ctx)
+    js_store(view, "editor", editor)
+    js_store(view, "file", js_object(ctx))
+    let workspace = js_object(ctx)
+    js_store(workspace, "getActiveViewOfType", js_method(view, "valueOf"))
+    let meta = js_object(ctx)
+    js_store(meta, "getFileCache", js_method(js_object(ctx), "valueOf"))
+    let app = js_object(ctx)
+    js_store(app, "metadataCache", meta)
+    js_store(app, "workspace", workspace)
+    js_store(plugin, "app", app)
+    js_store(plugin, "addCommand", js_method(commands, "push"))
+    let _ = js_invoke(plugin, "onload", [])
+    if msg(ctx, "exception") != 0 { return (false, "Could not register plugin commands.") }
+    for i in 0..js_count(commands) {
+        let action = js_index(commands, i)
+        if string(msg(js_get(action, "id"), "toString")) != command { continue }
+        let _ = js_invoke(action, "callback", [])
+        if msg(ctx, "exception") != 0 || (js_count(edits) != 1 && js_count(edits) != 3) { return (false, "No supported replacement from plugin.") }
+        let result = js_index(edits, 0)
+        if msg(result, "isString") == 0 { return (false, "Invalid plugin output.") }
+        return (true, string(msg(result, "toString")))
+    }
+    (false, "No such command in the installed plugin.")
+}
+
+priv fn line_transform(source: str, raw: str, a: Vec<str>) -> (bool, str) needs { Mac } {
+    let command = arg(a, 2)
+    let known = false
+    for s in sort_specs() { if s.id == "plugin run $command" { known = true } }
+    if !known { return (false, "Choose an action from plugin list.") }
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" }
+    let lines = raw.split(eol)
+    let n = lines.len()
+    if n > 0 && lines[n - 1].is_empty() { n -= 1 }
+    let offset: u64 = 0
+    if n > 0 && lines[0].trim() == "---" {
+        for i in 1..n {
+            if lines[i].trim() == "---" { offset = i + 1; break }
+        }
+        if offset == 0 { return (false, "Close the frontmatter before transforming lines.") }
+    }
+    let first = offset + 1
+    let last = n
+    if a.len() > 3 && a[3] != "all" {
+        first = std.num.parse_u64(a[3]) ?? return (false, "Supply the first line number.")
+        last = std.num.parse_u64(arg(a, 4)) ?? return (false, "Supply the last line number.")
+    }
+    if first <= offset || first > last || last > n { return (false, "Choose lines in the note body, after any frontmatter.") }
+    let input = std.text.join(lines.slice(first - 1, last), "\n")
+    if input.contains("\r") || input.contains("\0") || input.contains("\n") && eol == "\r\n" && raw.replace("\r\n", "").contains("\n") {
+        return (false, "Cannot safely transform mixed line endings.")
+    }
+    let (ok, output) = js_session(source, input, command)
+    if !ok { return (false, output) }
+    let text = ""
+    if first > 1 { text.push(std.text.join(lines.slice(0, first - 1), eol)); text.push(eol) }
+    text.push(output.replace("\n", eol))
+    if last < lines.len() { text.push(eol); text.push(std.text.join(lines.slice(last, lines.len()), eol)) }
+    (true, text)
+}
+priv fn extension_command(mut m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs } {
+    let op = arg(a, 1, "list")
+    let path = "${m.dir}/sort-and-permute-lines.js"
+    if op == "enable" {
+        let source = verified_source(abs_path(arg(a, 2, path)))
+        if source.is_empty() { return no("Expected the unchanged Sort and Permute Lines 0.9.0 main.js release.") }
+        if !atomic(path, source) { return no("Cannot install into this profile.") }
+        m.prefs.linePlugin = true
+        return yes("Enabled Sort and Permute Lines", std.json.encode(sort_specs()))
+    }
+    if op == "disable" { m.prefs.linePlugin = false; return yes("Disabled Sort and Permute Lines") }
+    if op == "list" {
+        if !m.prefs.linePlugin { return yes("No enabled plugins", "[]") }
+        if verified_source(path).is_empty() { return no("Reinstall the verified plugin release or use plugin disable.") }
+        return yes("Sort and Permute Lines 0.9.0", std.json.encode(sort_specs()))
+    }
+    if !one(op, "run preview") { return no("Choose plugin enable, disable, list, preview or run.") }
+    if !m.prefs.linePlugin { return no("Enable the verified plugin before running a command.") }
+    let source = verified_source(path)
+    if source.is_empty() { return no("Plugin is missing or changed. Reinstall the verified release.") }
+    let p = active(m.space)
+    let i = find_note(m.notes, p.target)
+    if p.kind != "note" || i >= m.notes.len() { return no("Choose a note before running an editor command.") }
+    if op == "run" && p.mode == "reading" { return no("Choose live or source to edit.") }
+    let n = m.notes[i].clone()
+    let (ok, text) = line_transform(source, n.text, a)
+    if !ok { return no(text) }
+    if op == "preview" { return yes(n.path, std.json.encode(text)) }
+    write_note(mut m, n.path, text, n.text)
+}
+
+priv fn live_plugin(mut d: Shell, mut m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs } {
+    let i = side_idx(m.space.active)
+    let edit = d.sites[i].editor
+    if d.sites[i].loaded.is_empty() || d.sites[i].mode == "reading" { return no("Choose an editable note.") }
+    let raw = d.sites[i].body
+    let preview = a.clone()
+    preview[1] = "preview"
+    if a.len() == 3 {
+        let (start, count) = selection(edit)
+        if count > 0 {
+            let body = msg(edit, "string")
+            let before = string(msg(body, "substringToIndex:", start))
+            let selected = string(msg(body, "substringWithRange:", start, count))
+            let first = before.split("\n").len()
+            let last = first + selected.split("\n").len() - (if selected.ends_with("\n") { 2 } else { 1 })
+            preview.push("$first")
+            preview.push("$last")
+        }
+    }
+    let res = extension_command(mut m, preview)
+    if !res.ok || a[1] == "preview" { return res }
+    let value = std.json.decode<str>(res.data) ?? return no("Invalid replacement.")
+    if value == raw { return yes("Unchanged") }
+    choose_range(edit, 0, units(raw))
+    let changed = text_control(mut d, mut m, ["insert", value])
+    if !changed.ok { return changed }
+    yes("Ran ${arg(a, 2)}", std.json.encode(d.sites[i].loaded))
+}

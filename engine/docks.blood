@@ -1,0 +1,230 @@
+namespace hematite
+
+priv fn tab_glyph(tab: str) -> str {
+    match tab {
+        "files" => "folder"
+        "navigator" => "books.vertical"
+        "outline" => "list.bullet.indent"
+        "links" => "link"
+        "local-graph" => "circle.hexagongrid"
+        "properties" => "slider.horizontal.3"
+        _ => "point.3.connected.trianglepath.dotted"
+    }
+}
+priv fn tab_title(tab: str) -> str {
+    match tab {
+        "files" => "Files"
+        "navigator" => "Navigator"
+        "outline" => "Outline"
+        "links" => "Links"
+        "local-graph" => "Local graph"
+        "properties" => "Properties"
+        _ => "Git"
+    }
+}
+priv fn dock_row(mut d: Shell, parent: u64, t: Theme, x: f64, y: f64, w: f64, glyph: str, title: str, args: Vec<str>, hot: bool = false) -> u64 needs { Mac } {
+    let v = hit(mut d, parent, x, y, w, 28.0, title, args)
+    if hot { bg(v, hex(t.selected)); rounded(v, 6.0) }
+    let col = if hot { t.accent } else { t.ink }
+    let image = msg(cls("NSImage"), "imageWithSystemSymbolName:accessibilityDescription:", ns(glyph), 0)
+    if image != 0 {
+        set(v, "setImage:", image)
+        set(v, "setImagePosition:", 2)
+        set(v, "setContentTintColor:", hex(if hot { t.accent } else { t.muted }))
+    }
+    caption(v, "  $title", col, 13.0, hot)
+    v
+}
+priv fn draw_scopes(mut d: Shell, m: Model, t: Theme, parent: u64, width: f64, h: f64) needs { Mac } {
+    let items = scopes(m)
+    let len = std.num.max(h, items.len().to_f64() * 30.0 + 108.0)
+    let doc = scrolled(parent, 0.0, 0.0, width - 1.0, h, len)
+    let y = len - 32.0
+    let _ = dock_row(mut d, doc, t, 8.0, y, width - 16.0, "tray", "All notes", ["navigator"], m.space.scope.is_empty())
+    let _ = dock_row(mut d, doc, t, 8.0, y - 30.0, width - 16.0, "pin", "Pinned", ["navigator", "pins"], m.space.scope == "pins")
+    y -= 70.0
+    for scope in items {
+        let glyph = if scope.starts_with("#") { "number" } else { "folder" }
+        let _ = dock_row(mut d, doc, t, 8.0, y, width - 16.0, glyph, scope, ["navigator", scope.clone()], scope == m.space.scope)
+        y -= 30.0
+    }
+}
+priv fn draw_files(mut d: Shell, m: Model, t: Theme, parent: u64, width: f64, height: f64, nav: bool) needs { Mac } {
+    let extra: f64 = if nav && width > 368.0 { 164.0 } else { 0.0 }
+    let w = width - extra
+    let top = height - 79.0
+    let group = if m.space.scope.is_empty() { "All notes" } else { m.space.scope.clone() }
+    let hits = file_hits(m, m.space.filter, false, nav)
+    let head = if nav { group } else { name(m.space.vault) }
+    if extra > 0.0 {
+        let _ = rect(parent, extra - 1.0, 0.0, 1.0, height - 48.0, t.rule)
+        let _ = label(parent, name(m.space.vault), 14.0, top, extra - 28.0, 14.0, t.heading, true)
+        draw_scopes(mut d, m, t, parent, extra, top - 8.0)
+    }
+    let title = hit(mut d, parent, extra + 8.0, top - 2.0, w - 84.0, 28.0, head, if nav { ["panel", "scopes"] } else { ["form", "vault"] })
+    caption(title, "  $head", t.heading, 14.0, true)
+    let _ = icon(mut d, parent, t, width - 72.0, top - 2.0, "arrow.up.arrow.down", "Sort notes", ["panel", "order"])
+    let _ = icon(mut d, parent, t, width - 40.0, top - 2.0, "square.and.pencil", "New note", ["form", "new"])
+    let box = rect(parent, extra + 12.0, top - 40.0, w - 24.0, 30.0, t.paper)
+    rounded(box, 7.0)
+    d.search = field(box, "Search notes", m.space.filter, 8.0, -1.0, w - 62.0, t)
+    if !m.space.filter.is_empty() {
+        let _ = icon(mut d, box, t, w - 54.0, 0.0, "xmark.circle", "Clear search", ["filter"])
+    }
+    let count = hits.len()
+    let page = if m.space.page * 100 >= count { 0 } else { m.space.page }
+    let start = page * 100
+    let end = std.num.min(start + 100, count)
+    let h = top - 90.0
+    let grouped = !nav && m.space.filter.is_empty() && m.space.order == "name"
+    let len: f64 = 6.0
+    let previous = ""
+    for k in start..end {
+        let folder = parent_dir(m.notes[hits[k]].path)
+        if grouped && folder != previous && !folder.is_empty() { len += 32.0 }
+        previous = folder.clone()
+        if grouped && m.space.folded.contains(folder) { continue }
+        len += if nav { 71.0 } else { 30.0 }
+    }
+    len = std.num.max(len, h)
+    let doc = scrolled(parent, extra, 40.0, w, h, len)
+    let y = len - 2.0
+    previous = ""
+    let current = active(m.space)
+    for k in start..end {
+        let note = m.notes[hits[k]]
+        let folder = parent_dir(note.path)
+        let closed = m.space.folded.contains(folder)
+        if grouped && folder != previous && !folder.is_empty() {
+            y -= 32.0
+            let v = dock_row(mut d, doc, t, 12.0, y, w - 24.0, if closed { "chevron.right" } else { "chevron.down" }, folder, ["folder", folder.clone()])
+            caption(v, "  $folder", t.ink, 13.0, true)
+        }
+        previous = folder.clone()
+        if grouped && closed { continue }
+        let hot = current.kind == "note" && current.target == note.path
+        let pin = m.space.pins.contains(note.path)
+        if nav {
+            y -= 71.0
+            let pad: f64 = 18.0
+            if hot { rounded(rect(doc, 8.0, y + 2.0, w - 16.0, 67.0, t.selected), 7.0) }
+            let _ = label(doc, name(note.path), pad, y + 42.0, w - 53.0, 14.0, if hot { t.accent } else { t.heading }, true)
+            let _ = label(doc, preview(note), pad, y + 23.0, w - 36.0, 12.0, t.muted)
+            let _ = label(doc, if folder.is_empty() { "${note.words} words" } else { folder.clone() }, pad, y + 5.0, w - 36.0, 11.0, t.muted)
+            let _ = hit(mut d, doc, 8.0, y + 1.0, w - 16.0, 68.0, note.path, ["open", note.path.clone()])
+            let _ = icon(mut d, doc, t, w - 39.0, y + 36.0, if pin { "pin.fill" } else { "pin" }, "Pin ${name(note.path)}", ["pin", note.path.clone()], pin)
+        } else {
+            y -= 30.0
+            let pad: f64 = if grouped && !folder.is_empty() { 26.0 } else { 12.0 }
+            let v = dock_row(mut d, doc, t, pad, y, w - pad - 10.0, if pin { "pin.fill" } else { "doc.text" }, name(note.path), ["open", note.path.clone()], hot)
+            set(v, "setToolTip:", ns(note.path))
+        }
+    }
+    if count == 0 { let _ = label(doc, "No matching notes", 16.0, h - 36.0, w - 24.0, 13.0, t.muted) }
+    if count > 100 {
+        let _ = label(parent, "${start + 1}–$end of $count", extra + 14.0, 10.0, w - 86.0, 12.0, t.muted)
+        if page > 0 { let _ = icon(mut d, parent, t, width - 72.0, 5.0, "chevron.left", "Previous page", ["page", "${page - 1}"]) }
+        if end < count { let _ = icon(mut d, parent, t, width - 40.0, 5.0, "chevron.right", "Next page", ["page", "${page + 1}"]) }
+    } else {
+        let _ = action(mut d, parent, t, extra + 8.0, 6.0, w - 54.0, "Daily note", ["daily"])
+        let _ = icon(mut d, parent, t, width - 40.0, 5.0, "arrow.clockwise", "Reload vault", ["reload"])
+    }
+}
+priv fn parent_dir(path: str) -> str { parent(path) }
+
+priv fn draw_context(mut d: Shell, m: Model, t: Theme, panel: u64, tab: str, w: f64, h: f64) needs { Mac } {
+    let p = active(m.space)
+    let idx = find_note(m.notes, p.target)
+    let _ = label(panel, tab_title(tab), 15.0, h - 79.0, w - 60.0, 15.0, t.heading, true)
+    if idx >= m.notes.len() || p.kind != "note" {
+        let _ = label(panel, "Select a note to inspect it.", 15.0, h - 118.0, w - 28.0, 13.0, t.muted)
+        let _ = action(mut d, panel, t, 12.0, h - 158.0, w - 24.0, "Quick switcher", ["panel", "quick"], true)
+        return
+    }
+    let n = m.notes[idx]
+    let rel = relations(m, idx)
+    let props = properties(n.text)
+    let height = h - 95.0
+    let len = if tab == "properties" { props.len().to_f64() * 56.0 + 122.0 } else {
+        (rel.backlinks.len() + rel.outgoing.len() + rel.missing.len() + n.headings.len()).to_f64() * 30.0 + 218.0
+    }
+    let y = std.num.max(len, height)
+    let doc = scrolled(panel, 0.0, 0.0, w, height, y)
+    if tab == "properties" {
+        let _ = icon(mut d, panel, t, w - 43.0, h - 82.0, "plus", "Add property", ["form", "property set"])
+        for pair in props {
+            let (key, val) = pair
+            y -= 56.0
+            let _ = label(doc, key, 16.0, y + 30.0, w - 44.0, 12.0, t.muted)
+            let _ = action(mut d, doc, t, 10.0, y + 2.0, w - 54.0, val, ["form", "property set", key.clone(), val.clone()])
+            let _ = icon(mut d, doc, t, w - 42.0, y + 4.0, "minus.circle", "Remove $key", ["form", "property remove", key.clone()])
+        }
+        let _ = action(mut d, doc, t, 12.0, y - 43.0, w - 24.0, "Add property", ["form", "property set"], true)
+        let _ = action(mut d, doc, t, 12.0, y - 79.0, w - 24.0, "View in Bases", ["base", "open"])
+        return
+    }
+    if tab == "outline" {
+        for title in n.headings {
+            y -= 30.0
+            let indent = 10.0 + (title.split(" ")[0].len().to_f64() - 1.0) * 12.0
+            let _ = action(mut d, doc, t, indent, y, w - indent - 8.0, title.replace("#", "").trim(), ["goto", title.clone()])
+        }
+        if n.headings.is_empty() { let _ = label(doc, "No headings", 16.0, y - 25.0, w - 32.0, 13.0, t.muted); y -= 30.0 }
+        y -= 18.0
+        let _ = rect(doc, 16.0, y, w - 32.0, 1.0, t.rule)
+    }
+    let groups = [rel.backlinks, rel.outgoing, rel.missing]
+    for k in 0..3 {
+        let group = groups[k]
+        if k == 2 && group.is_empty() { continue }
+        let heading = arg(["Backlinks", "Outgoing links", "Unresolved"], k)
+        y -= 41.0
+        let _ = label(doc, heading, 16.0, y, w - 62.0, 14.0, t.heading, true)
+        let _ = label(doc, "${group.len()}", w - 36.0, y, 34.0, 12.0, t.muted)
+        for link in group {
+            y -= 30.0
+            let cmd: Vec<str> = if k == 2 { ["form", "new", link.clone()] } else { ["open", link.clone()] }
+            let _ = dock_row(mut d, doc, t, 14.0, y, w - 26.0, arg(["arrow.turn.down.right", "arrow.up.right", "plus"], k), name(link), cmd)
+        }
+    }
+    let _ = action(mut d, doc, t, 10.0, y - 53.0, w - 20.0, "Local graph", ["dock", "show", "local-graph"], true)
+}
+priv fn draw_git(mut d: Shell, panel: u64, t: Theme, w: f64, h: f64) needs { Mac } {
+    let _ = label(panel, "Git", 16.0, h - 79.0, w - 32.0, 15.0, t.heading, true)
+    let defs = ["Status", "View changes", "Commit note", "Commit vault", "Note history", "Vault history", "View revision", "Restore revision", "Ignore a type", "Ignore a folder", "Size threshold", "Exclusion rules", "Refresh size list", "Clear exclusions", "Initialize repository"]
+    let ids = ["status", "diff", "note", "commit", "history", "log", "show", "restore", "ignore type", "ignore folder", "ignore size", "ignore", "ignore refresh", "ignore clear", "init"]
+    let area = scrolled(panel, 0.0, 0.0, w, h - 93.0, 640.0)
+    let y = std.num.max(h - 93.0, 640.0)
+    for i in 0..defs.len() {
+        if i == 8 || i == 14 { y -= 17.0; let _ = rect(area, 16.0, y, w - 32.0, 1.0, t.rule); y -= 12.0 }
+        y -= 33.0
+        let op = ids[i]
+        let cmd: Vec<str> = if op == "note" { ["form", "commit note"] }
+            else if op == "history" { ["panel", "history"] }
+            else if op == "ignore refresh" { ["git", "ignore", "refresh"] }
+            else if one(op, "status diff log ignore") { ["git", op.clone()] }
+            else { ["form", "git $op"] }
+        let _ = action(mut d, area, t, 10.0, y, w - 20.0, defs[i], cmd, i == 2)
+    }
+    let _ = label(area, "Local versions only", 16.0, y - 44.0, w - 32.0, 12.0, t.muted)
+}
+priv fn draw_dock(mut d: Shell, m: Model, t: Theme, which: str, x: f64, width: f64) needs { Mac } {
+    let g = d.geometry
+    let h = g.height - g.bottom - 1.0
+    let panel = rect(d.stage, x, g.bottom + 1.0, width, h, t.side)
+    let tabs = if which == "left" { m.space.leftTabs.clone() } else { m.space.rightTabs.clone() }
+    let selected = if which == "left" { m.space.leftTab.clone() } else { m.space.rightTab.clone() }
+    let _ = rect(panel, 0.0, h - 48.0, width, 1.0, t.rule)
+    let step = std.num.min(36.0, (width - 47.0) / std.num.max(1.0, tabs.len().to_f64()))
+    for i in 0..tabs.len() {
+        let tab = tabs[i]
+        let _ = icon(mut d, panel, t, 8.0 + step * i.to_f64(), h - 39.0, tab_glyph(tab), tab_title(tab), ["dock", "show", tab.clone(), which.clone()], tab == selected, std.num.min(step, 30.0))
+    }
+    let _ = icon(mut d, panel, t, width - 38.0, h - 39.0, "ellipsis", "Edit $which sidebar", ["panel", "dock", which.clone()])
+    match selected {
+        "files" | "navigator" => draw_files(mut d, m, t, panel, width, h, selected == "navigator")
+        "git" => draw_git(mut d, panel, t, width, h)
+        "local-graph" => draw_local_graph(mut d, m, t, panel, width, h)
+        _ => draw_context(mut d, m, t, panel, selected, width, h)
+    }
+}

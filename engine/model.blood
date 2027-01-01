@@ -1,0 +1,193 @@
+namespace hematite
+
+// The same model backs the terminal, saved layout and the desktop.
+@derive(std.Json)
+pub struct Pane {
+    pub kind: str = "note"
+    pub target: str = ""
+    pub mode: str = "live"
+    pub query: str = ""
+    pub sort: str = ""
+    pub descending: bool = false
+    pub context: str = ""
+    pub view: str = ""
+    pub zoom: u64 = 100
+    pub page: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Workspace {
+    pub vault: str = ""
+    pub left: Pane = Pane {}
+    pub right: Pane = Pane {}
+    pub split: bool = false
+    pub active: str = "left"
+    pub ratio: u64 = 50
+    pub leftTabs: Vec<str> = ["files", "navigator", "git"]
+    pub rightTabs: Vec<str> = ["outline", "links", "properties", "local-graph"]
+    pub leftTab: str = "files"
+    pub rightTab: str = "outline"
+    pub hiddenLeftTab: str = ""
+    pub hiddenRightTab: str = ""
+    pub filter: str = ""
+    pub scope: str = ""
+    pub order: str = "name"
+    pub pins: Vec<str> = []
+    pub folded: Vec<str> = []
+    pub page: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Settings {
+    pub theme: str = DEFAULT_THEME
+    pub fontSize: u64 = 17
+    pub lineSpacing: u64 = 5
+    pub defaultMode: str = "live"
+    pub leftWidth: u64 = 234
+    pub rightWidth: u64 = 236
+    pub showStatus: bool = true
+    pub linePlugin: bool = false
+    pub dailyFolder: str = "Journal"
+    pub templateFolder: str = "Templates"
+}
+
+priv struct Model {
+    dir: str
+    space: Workspace = Workspace {}
+    prefs: Settings = Settings {}
+    notes: Vec<Note>
+    css: str = ""
+    savedSpace: str = ""
+    savedCommands: str = ""
+    custom: Vec<Custom> = []
+    savedPrefs: str = ""
+    warning: str = ""
+    serial: u64 = 0
+    created: Vec<(str, str)> = []
+}
+
+priv struct Reply {
+    ok: bool = true
+    message: str = ""
+    data: str = "null"
+}
+priv fn yes(message: str, data: str = "null") -> Reply {
+    Reply { message: message.clone(), data: data.clone() }
+}
+priv fn no(message: str) -> Reply { Reply { ok: false, message: message.clone() } }
+priv fn result(r: Reply) -> str {
+    let m = std.json.encode(r.message)
+    "{\"ok\":${r.ok},\"message\":$m,\"data\":${r.data}}"
+}
+priv fn arg(a: Vec<str>, i: u64, fallback: str = "") -> str {
+    if i < a.len() { a[i].clone() } else { fallback.clone() }
+}
+priv fn rest(a: Vec<str>, i: u64) -> Vec<str> {
+    if i >= a.len() { [] } else { a.slice(i, a.len()) }
+}
+priv fn tail(a: Vec<str>, i: u64) -> str { std.text.join(rest(a, i), " ") }
+priv fn in_range(n: u64, lo: u64, hi: u64) -> bool { n >= lo && n <= hi }
+priv fn one(s: str, choices: str) -> bool { choices.split(" ").contains(s) }
+priv fn side(s: str) -> bool { s == "left" || s == "right" }
+priv fn mode(s: str) -> bool { one(s, "live source reading") }
+priv fn valid_part(s: str) -> bool {
+    !s.is_empty() && s.len() <= 255 && !s.starts_with(".") && !s.contains("/") && !s.contains("\n") && !s.contains("\r") && !s.contains("\0")
+}
+priv fn valid_path(path: str) -> bool {
+    if path.is_empty() { return false }
+    for part in path.split("/") { if !valid_part(part) { return false } }
+    true
+}
+priv fn safe_file(root: str, path: str) -> bool needs { std.sys.Fs } {
+    if !valid_path(path) { return false }
+    let here = root.clone()
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        here.push("/${parts[i]}")
+        if (try std.sys.Fs.lstat(here)).ok() is .Some(st) {
+            if i + 1 == parts.len() { return st.kind is .File }
+            if !(st.kind is .Dir) { return false }
+        } else { return true }
+    }
+    false
+}
+priv fn parent(path: str) -> str {
+    let v = path.split("/")
+    std.text.join(v.slice(0, v.len() - 1), "/")
+}
+priv fn find_note(notes: Vec<Note>, input: str) -> u64 {
+    // Persisted pane targets and UI actions always carry exact .md paths.
+    // If one disappears, never fall back to another folder or case variant.
+    if input.ends_with(".md") {
+        for i in 0..notes.len() { if notes[i].path == input { return i } }
+        return notes.len()
+    }
+    let exact = "$input.md"
+    let key = std.text.lower(exact)
+    let hit = notes.len()
+    let count: u64 = 0
+    for i in 0..notes.len() {
+        if notes[i].path == exact { return i }
+        let p = std.text.lower(notes[i].path)
+        if p == key || (!input.contains("/") && p.ends_with("/$key")) {
+            count += 1
+            hit = i
+        }
+    }
+    if count == 1 { hit } else { notes.len() }
+}
+priv fn get_pane(w: Workspace, which: str) -> Pane {
+    if which == "right" { w.right.clone() } else { w.left.clone() }
+}
+priv fn active(w: Workspace) -> Pane { get_pane(w, w.active) }
+priv fn put_pane(mut w: Workspace, which: str, p: Pane) {
+    if which == "right" { w.right = p.clone(); w.split = true }
+    else { w.left = p.clone() }
+    w.active = which.clone()
+}
+priv fn valid_url(url: str) -> bool needs { Mac } {
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains("\n") || url.contains("\0") { return false }
+    let uri = msg(cls("NSURL"), "URLWithString:", ns(url))
+    uri != 0 && msg(msg(uri, "host"), "length") > 0 && msg(uri, "user") == 0 && msg(uri, "password") == 0
+}
+priv fn url_of(s: str) -> str {
+    if s.contains("://") { s.clone() } else { "https://$s" }
+}
+priv fn panels() -> Vec<str> { ["files", "navigator", "outline", "links", "local-graph", "properties", "git"] }
+priv fn validate_space(w: Workspace) -> str needs { Mac } {
+    if w.vault == "/" || !w.vault.starts_with("/") || w.vault.contains("\0") { return "Use an absolute vault path." }
+    if w.page > 100000 { return "Invalid page." }
+    if !side(w.active) || (!w.split && w.active == "right") { return "Invalid active pane." }
+    if !in_range(w.ratio, 30, 70) { return "Split ratio must be 30 to 70." }
+    if !one(w.order, "name recent words") { return "Choose name, recent or words." }
+    let seen: Vec<str> = []
+    for group in [w.leftTabs.clone(), w.rightTabs.clone()] {
+        for tab in group {
+            if !panels().contains(tab) || seen.contains(tab) { return "Unknown or duplicate tab: $tab" }
+            seen.push(tab.clone())
+        }
+    }
+    if (!w.leftTab.is_empty() && !w.leftTabs.contains(w.leftTab)) || (!w.rightTab.is_empty() && !w.rightTabs.contains(w.rightTab)) { return "Active tab must belong to its dock." }
+    for p in [w.left.clone(), w.right.clone()] {
+        if p.page > 100000 { return "Invalid data page." }
+        if !mode(p.mode) || !in_range(p.zoom, 40, 250) { return "Invalid mode or zoom." }
+        if !p.context.is_empty() && (!valid_path(p.context) || !p.context.ends_with(".md")) { return "Invalid Base context." }
+        match p.kind {
+            "web" => { if !valid_url(p.target) { return "Supply an HTTP or HTTPS address." } }
+            "note" => { if !p.target.is_empty() && (!valid_path(p.target) || !p.target.ends_with(".md")) { return "Invalid note path." } }
+            "base" => { if !p.target.is_empty() && (!valid_path(p.target) || !p.target.ends_with(".base")) { return "Invalid Base path." } }
+            "graph" => { if !p.target.is_empty() && !valid_path(p.target) { return "Invalid graph path." } }
+            _ => { return "Unknown pane type." }
+        }
+    }
+    ""
+}
+priv fn validate_prefs(s: Settings) -> str {
+    if !theme_names().contains(s.theme) { return "Themes: ${std.text.join(theme_names(), ", ")}." }
+    if !mode(s.defaultMode) { return "Modes: source, live, reading." }
+    if !in_range(s.fontSize, 12, 32) || s.lineSpacing > 16 { return "Font size must be 12 to 32. Line spacing must be 0 to 16." }
+    if !in_range(s.leftWidth, 206, 390) || !in_range(s.rightWidth, 206, 390) { return "Dock widths must be 206 to 390." }
+    if !valid_path(s.templateFolder) { return "Invalid template folder." }
+    if !s.dailyFolder.is_empty() && !valid_path(s.dailyFolder) { return "Invalid daily folder." }
+    ""
+}

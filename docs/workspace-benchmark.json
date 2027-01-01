@@ -1,0 +1,27 @@
+[
+  {
+    "ready_ms": 190,
+    "rss_mib": 120.3,
+    "cli_quick_ms": 67
+  },
+  {
+    "ready_ms": 193,
+    "rss_mib": 120.4,
+    "cli_quick_ms": 82
+  },
+  {
+    "ready_ms": 195,
+    "rss_mib": 120.7,
+    "cli_quick_ms": 89
+  },
+  {
+    "ready_ms": 197,
+    "rss_mib": 120.5,
+    "cli_quick_ms": 83
+  },
+  {
+    "ready_ms": 194,
+    "rss_mib": 120.6,
+    "cli_quick_ms": 73
+  }
+]

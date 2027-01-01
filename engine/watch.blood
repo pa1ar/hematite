@@ -1,0 +1,60 @@
+namespace hematite
+
+@derive(Copy)
+@repr(C, nopad)
+pub struct WatchABI { priv tag: u8 }
+
+// FSEvents delivers on the main queue. A one-byte dirty flag coalesces
+// filesystem events. Only the main loop, after flushing drafts, may reindex.
+@c_fn("hematite_vault_changed")
+pub fn vault_changed(stream: u64, flag: u64, count: u64, paths: u64, flags: u64, ids: u64) needs { Mac } {
+    if msg(flag, "length") != 0 { return }
+    for i in 0..count {
+        let path = string(msg(paths, "objectAtIndex:", i))
+        if path.contains("/.") { continue }
+        // Includes directory creation, removal and renames. Ignore files
+        // unrelated to the index and all of the profile's RPC traffic.
+        let word: Vec<u8> = Vec.filled(4, 0)
+        Mac.copy(flags + 4 * i, mut word)
+        let bits = std.bytes.load_u32_le(word, 0)
+        if (bits & 131079) != 0 || path.ends_with(".md") || path.ends_with(".base") {
+            set(flag, "setLength:", 1)
+            break
+        }
+    }
+}
+priv fn unwatch(mut d: Shell) needs { Mac } {
+    if d.stream != 0 {
+        Mac.watch_stop(d.stream)
+        Mac.watch_invalidate(d.stream)
+        Mac.watch_release(d.stream)
+        d.stream = 0
+    }
+    release(d.changed)
+    d.changed = 0
+}
+priv fn watch_vault(mut d: Shell, root: str) needs { Mac } {
+    unwatch(mut d)
+    d.watched = root.clone()
+    let queue = Mac.symbol(std.u64.MAX - 1, std.ffi.cstr_static("_dispatch_main_q").as_ptr())
+    if queue == 0 { info(mut d, "File notifications unavailable. Use reload."); return }
+    let flag = msg(cls("NSMutableData"), "new")
+    let storage = msg(cls("NSMutableData"), "dataWithLength:", 40)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(0)
+    bytes.push_u64_le(flag)
+    bytes.push_u64_le(Mac.symbol(std.u64.MAX - 1, std.ffi.cstr_static("CFRetain").as_ptr()))
+    bytes.push_u64_le(Mac.symbol(std.u64.MAX - 1, std.ffi.cstr_static("CFRelease").as_ptr()))
+    let context = Mac.put(msg(storage, "mutableBytes"), bytes.view_of())
+    let paths = msg(cls("NSArray"), "arrayWithObject:", ns(root))
+    // UseCFTypes | IgnoreSelf | FileEvents. No historical replay.
+    let stream = Mac.watch_create(0, Mac.file_callback().raw(), context, paths, std.u64.MAX, 0.18, 25)
+    if stream != 0 {
+        Mac.watch_queue(stream, queue)
+        if Mac.watch_start(stream) != 0 { d.stream = stream; d.changed = flag; return }
+        Mac.watch_invalidate(stream)
+        Mac.watch_release(stream)
+    }
+    release(flag)
+    info(mut d, "File notifications unavailable. Use reload.")
+}

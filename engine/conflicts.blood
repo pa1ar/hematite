@@ -1,0 +1,96 @@
+namespace hematite
+
+// Keep the dirty text in its existing NSTextView until the writer explicitly
+// preserves a copy or asks for the disk version. Never clear a failed draft
+// merely because an agent inspected the window or the layout changed size.
+priv fn conflict_bar(mut d: Shell, m: Model, i: u64, message: str) needs { Mac } {
+    if d.conflict != 0 { return }
+    d.conflict = i + 1
+    let t = styled(m.prefs, m.css)
+    d.banner = rect(d.root, 0.0, 0.0, d.geometry.width, 51.0, t.selected)
+    let w = d.geometry.width
+    let _ = label(d.banner, message, 16.0, 13.0, w - 252.0, 13.0, t.ink, true)
+    let _ = action(mut d, d.banner, t, w - 206.0, 12.0, 190.0, "Keep draft as a copy", ["resolve", "copy"], true)
+    d.render = false
+}
+priv fn recover(mut d: Shell, mut m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs } {
+    let i = if d.conflict == 0 { side_idx(m.space.active) } else { d.conflict - 1 }
+    let path = d.sites[i].loaded.clone()
+    if path.is_empty() { return no("No editor draft.") }
+    let draft = string(msg(d.sites[i].editor, "string"))
+    let disk = if safe_file(m.space.vault, path) { std.sys.Fs.read_text("${m.space.vault}/$path") ?? "" } else { "" }
+    if a[0] == "draft" {
+        return yes(path, "{\"pane\":\"${side_at(i)}\",\"conflict\":${d.conflict != 0},\"draft\":${std.json.encode(draft)},\"disk\":${std.json.encode(disk)}}")
+    }
+    if d.conflict == 0 { return no("No conflict to resolve.") }
+    let op = arg(a, 1)
+    if !one(op, "copy reload") { return no("Use resolve copy [new path] or resolve reload to discard the draft.") }
+    let name = arg(a, 2, "Recovered ${new_id()}.md")
+    if !name.ends_with(".md") { name.push(".md") }
+    if op == "copy" {
+        let saved = create_note(mut m, name, draft)
+        if !saved.ok { return saved }
+        m.created.clear()
+    }
+    let root = m.space.vault.clone()
+    if !load_notes(mut m, root) { return no(if op == "copy" { "Saved $name. Failed to reload vault." } else { "Cannot reload vault." }) }
+    d.sites[i].loaded = ""
+    remove(d.banner)
+    d.banner = 0
+    d.conflict = 0
+    d.render = true
+    let result = if op == "copy" { "Saved draft to $name" } else { "Reloaded disk version" }
+    info(mut d, result)
+    yes(result, if op == "copy" { std.json.encode(name) } else { "null" })
+}
+priv fn inspection(a: Vec<str>) -> bool {
+    let op = arg(a, 0)
+    one(op, "draft resolve status commands help --help ui selection select select-all copy capture settings read links outline list quick scopes palette") || (op == "css" && a.len() == 1) || (op == "sync" && arg(a, 1) == "status")
+}
+priv fn reset_vault_views(mut d: Shell) needs { Mac } {
+    if !d.pop.kind.is_empty() { dismiss(mut d) }
+    for i in 0..2 {
+        d.sites[i].loaded = ""
+        free_web(mut d.sites[i])
+    }
+    d.gitStatus = ""
+    d.drag = ""
+    d.pending.clear()
+    d.focus = "pane"
+    d.render = true
+}
+priv fn refresh_live(mut d: Shell, mut m: Model) -> Reply needs { Mac, std.sys.Fs } {
+    let before = m.serial
+    let vault = m.space.vault.clone()
+    let r = refresh_config(mut m)
+    if r.ok && vault != m.space.vault { reset_vault_views(mut d) }
+    else if r.ok && d.watched == m.space.vault && msg(d.changed, "length") > 0 {
+        set(d.changed, "setLength:", 0)
+        if !load_notes(mut m, vault) { info(mut d, "Vault refresh failed. Check the files, then use reload.") }
+        else { d.render = true }
+    }
+    m.warning = if !r.ok { r.message.clone() } else { "" }
+    if !r.ok { info(mut d, r.message) }
+    if m.serial != before { d.render = true; if !r.message.is_empty() { info(mut d, r.message) } }
+    r
+}
+priv fn external_edits(mut d: Shell, mut m: Model) needs { Mac, std.sys.Fs } {
+    if d.conflict != 0 { return }
+    for i in 0..2 {
+        let path = d.sites[i].loaded
+        if path.is_empty() { continue }
+        let j = find_note(m.notes, path)
+        if j >= m.notes.len() { continue }
+        let full = "${m.space.vault}/$path"
+        if !safe_file(m.space.vault, path) { continue }
+        let st = std.sys.Fs.lstat(full) ?? continue
+        if st.modified.ns == m.notes[j].modified { continue }
+        let body = std.sys.Fs.read_text(full) ?? continue
+        let n = parse(path, body)
+        n.modified = st.modified.ns
+        let _ = m.notes.replace(j, move n) ?? continue
+        m.serial += 1
+        d.render = true
+        info(mut d, "Reloaded $path from disk")
+    }
+}

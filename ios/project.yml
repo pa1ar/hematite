@@ -1,0 +1,59 @@
+name: Hematite
+options:
+  bundleIdPrefix: io.1ar
+  deploymentTarget: { iOS: "26.0" }
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    HEMATITE_BUNDLE_ID: io.1ar.hematite.ios
+    CODE_SIGN_STYLE: Automatic
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "0.3.0"
+    CURRENT_PROJECT_VERSION: "1"
+    # Blood's static library and generated header, built by ios/build.sh.
+    SWIFT_INCLUDE_PATHS: $(SRCROOT)/build/core
+    "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": $(SRCROOT)/build/core/ios-arm64
+    "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": $(SRCROOT)/build/core/ios-sim-arm64
+    "ARCHS[sdk=iphonesimulator*]": arm64
+targets:
+  Hematite:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+      - Assets.xcassets
+      - { path: ../Fieldwork, type: folder, buildPhase: resources }
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(HEMATITE_BUNDLE_ID)
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    info:
+      path: build/Info.plist
+      properties:
+        CFBundleDisplayName: Hematite
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: { UIColorName: Paper }
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        # The vault is an ordinary folder in the Files app.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        ITSAppUsesNonExemptEncryption: false
+        # Plain http is refused in code except for this machine, which is how the simulator reaches the Mac.
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true }
+  HematiteTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies: [{ target: Hematite }]
+    settings:
+      base: { GENERATE_INFOPLIST_FILE: YES, PRODUCT_BUNDLE_IDENTIFIER: $(HEMATITE_BUNDLE_ID).tests }
+schemes:
+  Hematite:
+    build: { targets: { Hematite: all, HematiteTests: [test] } }
+    run: { config: Release }
+    test:
+      # Measurements only mean something in the optimized build.
+      config: Release
+      targets: [HematiteTests]

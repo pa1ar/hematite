@@ -1,0 +1,79 @@
+namespace hematite
+
+priv fn link_command(mut m: Model, a: Vec<str>) -> Reply needs { Mac, std.sys.Fs } {
+    let p = active(m.space)
+    let i = find_note(m.notes, arg(a, 2, if p.kind == "note" { p.target.clone() } else { "" }))
+    if i == m.notes.len() { return no("Choose a note.") }
+    let note = m.notes[i].clone()
+    if a[0] == "follow" {
+        let name = arg(a, 1).split("|")[0].split("#")[0].trim()
+        if name.starts_with("https://") || name.starts_with("http://") { return layout_cmd(mut m, ["web", arg(a, 1)]) }
+        let j = if name.is_empty() && arg(a, 1).starts_with("#") { i } else { link_id(index_paths(m.notes), note.path, name, m.notes.len()) }
+        if j == m.notes.len() { return no("Missing or ambiguous target: $name") }
+        let path = m.notes[j].path.clone()
+        return layout_cmd(mut m, ["open", path])
+    }
+    let line = std.num.parse_u64(arg(a, 1)) ?? return no("Specify a one-based task line.")
+    let lines = note.text.split("\n")
+    if !in_range(line, 1, lines.len()) { return no("Invalid line number.") }
+    let v = lines[line - 1]
+    let text = std.text.lower(v.trim())
+    let checked = text.starts_with("- [x]")
+    if !checked && !text.starts_with("- [ ]") { return no("No task on that line.") }
+    let at = (v.find("[") ?? return no("No task.")) + 1
+    let updated = v[0..at].clone()
+    updated.push(if checked { " " } else { "x" })
+    updated.push(v[at + 1..v.len()].clone())
+    lines[line - 1] = updated
+    write_note(mut m, note.path, std.text.join(lines, "\n"), note.text)
+}
+priv fn markdown_hit(body: str, pos: u64) -> Vec<str> needs { Mac } {
+    let start: u64 = 0
+    let n: u64 = 0
+    for line in body.split("\n") {
+        n += 1
+        let end = start + units(line)
+        if pos >= start && pos <= end {
+            let text = std.text.lower(line.trim())
+            if text.starts_with("- [x]") || text.starts_with("- [ ]") {
+                let box = line.find("[") ?? 2
+                if pos >= start + box && pos <= start + box + 3 { return ["task", "$n"] }
+            }
+            let at: u64 = 0
+            while at < line.len() {
+                let a = line.find_from("[[", at) ?? break
+                let b = line.find_from("]]", a + 2) ?? break
+                let left = start + units(line[0..a].clone())
+                let right = left + units(line[a..b + 2].clone())
+                if pos >= left && pos <= right { return ["follow", line[a + 2..b].clone()] }
+                at = b + 2
+            }
+            at = 0
+            while at < line.len() {
+                let left = line.find_from("[", at) ?? break
+                let split = line.find_from("](", left + 1) ?? break
+                let right = line.find_from(")", split + 2) ?? break
+                if pos >= start + units(line[0..left].clone()) && pos <= start + units(line[0..right + 1].clone()) {
+                    let target = line[split + 2..right].clone()
+                    return ["follow", target.replace("%20", " ")]
+                }
+                at = right + 1
+            }
+            return []
+        }
+        start = end + 1
+    }
+    []
+}
+priv fn note_at(d: Shell, which: str, x: f64, y: f64) -> Vec<str> needs { Mac } {
+    let s = d.sites[side_idx(which)]
+    if s.loaded.is_empty() { return [] }
+    let frame = components(s.scroll, "frame")
+    let bounds = components(msg(s.scroll, "contentView"), "bounds")
+    if frame.len() != 4 || bounds.len() != 4 { return [] }
+    let dx = x - frame[0]
+    let dy = frame[3] - y + frame[1]
+    if dx < 0.0 || dy < 0.0 || dx >= frame[2] || dy >= frame[3] { return [] }
+    let index = msg(s.editor, "characterIndexForInsertionAtPoint:", 0, 0, 0, 0, dx + bounds[0], dy + bounds[1])
+    markdown_hit(s.body, index)
+}

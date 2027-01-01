@@ -1,0 +1,156 @@
+namespace hematite
+
+priv struct OptionRow {
+    title: str
+    caption: str
+    symbol: str
+    command: Vec<str>
+}
+priv fn choice(title: str, hint: str, glyph: str, a: Vec<str>) -> OptionRow {
+    OptionRow { title: title.clone(), caption: hint.clone(), symbol: glyph.clone(), command: a.clone() }
+}
+priv fn choice_for(s: Spec) -> Vec<str> {
+    let id = s.id
+    if one(id, "settings quick css") { return ["panel", id.clone()] }
+    if one(id, "theme order") { return ["panel", if id == "theme" { "settings" } else { "order" }] }
+    if id == "template insert" { return ["panel", "templates"] }
+    if id == "base open" { return ["panel", "bases"] }
+    if id == "base view" { return ["panel", "views"] }
+    if id == "base source" { return ["panel", "base-source"] }
+    if id == "base context" { return ["panel", "context"] }
+    if id == "git init" || id == "git ignore clear" || one(id, "vault workspace search") { return ["form", id.clone()] }
+    if !s.parameters.is_empty() && !s.parameters.starts_with("[") { return ["form", id.clone()] }
+    if id == "base filter" { return ["form", id.clone()] }
+    id.split(" ")
+}
+priv fn choices(p: Popup, m: Model) -> Vec<OptionRow> {
+    let rows: Vec<OptionRow> = []
+    let q = p.query.trim()
+    if p.kind == "quick" {
+        for i in file_hits(m, q, true, false) {
+            let path = m.notes[i].path
+            let glyph = if m.space.pins.contains(path) { "pin.fill" } else if active(m.space).target == path { "doc.text.fill" } else { "doc.text" }
+            rows.push(choice(name(path), parent(path), glyph, ["open", path.clone(), p.pane.clone()]))
+            if rows.len() == 120 { break }
+        }
+        if !q.is_empty() && find_note(m.notes, q) == m.notes.len() && valid_path(q) {
+            rows.push(choice("Create “$q”", "New note", "square.and.pencil", ["form", "new", q.clone()]))
+        }
+    } else if p.kind == "palette" {
+        for s in specs(q, m) {
+            if one(s.id, "panel form submit click ui capture launch dismiss commands palette pick input batch window") || one(s.id.replace(" ", "-"), "sync-setup sync-watch") { continue }
+            let hint = if !s.keys.is_empty() { s.keys.clone() } else { s.id.clone() }
+            let glyph = if s.id.starts_with("git ") { tab_glyph("git") } else if s.id.starts_with("base ") { "tablecells" } else if s.id.starts_with("dock ") { "sidebar.left" } else if s.id.starts_with("web") { "globe" } else if s.id.starts_with("sync") { "arrow.triangle.2.circlepath" } else { "command" }
+            rows.push(choice(s.label, hint, glyph, choice_for(s)))
+        }
+    } else if p.kind == "history" {
+        for line in p.files {
+            if match_rank(line, q) >= 4 { continue }
+            let parts = line.split("  ")
+            if parts.len() < 4 { continue }
+            let subject = std.text.join(parts.slice(3, parts.len()), "  ")
+            rows.push(choice(subject, "${parts[0]}    ${parts[1].split(" ")[0]}", "clock.arrow.circlepath", ["git", "show", parts[0].clone(), arg(p.args, 0)]))
+        }
+    } else if p.kind == "templates" {
+        for file in templates(m) {
+            if match_rank(file, q) < 4 { rows.push(choice(name(file), parent(file), "doc.on.doc", ["template", "insert", file.clone()])) }
+        }
+    } else if p.kind == "views" {
+        for v in p.files {
+            if match_rank(v, q) < 4 { rows.push(choice(v, "Table", "tablecells", ["in", p.pane.clone(), "base", "view", v.clone()])) }
+        }
+        if p.files.is_empty() { rows.push(choice("Notes", "Default", "tablecells", ["in", p.pane.clone(), "base", "view"])) }
+    } else if p.kind == "context" {
+        rows.push(choice("Use the Base file", "Default", "tablecells", ["in", p.pane.clone(), "base", "context"]))
+        for i in file_hits(m, q, true, false) {
+            let path = m.notes[i].path
+            rows.push(choice(name(path), parent(path), "doc.text", ["in", p.pane.clone(), "base", "context", path.clone()]))
+            if rows.len() > 120 { break }
+        }
+    } else if p.kind == "bases" {
+        rows.push(choice("All notes", "Default table", "tablecells", ["in", p.pane.clone(), "base", "open"]))
+        for path in p.files {
+            if match_rank(path, q) < 4 { rows.push(choice(name(path), parent(path), "tablecells", ["in", p.pane.clone(), "base", "open", path.clone()])) }
+        }
+        rows.push(choice("New Base", "Create a table", "plus", ["form", "base new", q.clone()]))
+    } else if p.kind == "scopes" {
+        rows.push(choice("All notes", "", "tray", ["navigator"]))
+        rows.push(choice("Pinned", "", "pin", ["navigator", "pins"]))
+        for scope in scopes(m) {
+            if match_rank(scope, q) < 4 { rows.push(choice(scope, "", if scope.starts_with("#") { "number" } else { "folder" }, ["navigator", scope.clone()])) }
+        }
+    } else if p.kind == "order" {
+        for id in ["name", "recent", "words"] {
+            let title = if id == "name" { "File name" } else if id == "recent" { "Last modified" } else { "Word count" }
+            rows.push(choice(title, if m.space.order == id { "Selected" } else { "" }, if m.space.order == id { "checkmark" } else { "arrow.up.arrow.down" }, ["order", id.clone()]))
+        }
+    } else if p.kind == "dock" {
+        let side = p.pane
+        let tabs = if side == "left" { m.space.leftTabs.clone() } else { m.space.rightTabs.clone() }
+        let selected = if side == "left" { m.space.leftTab.clone() } else { m.space.rightTab.clone() }
+        let other = if side == "left" { "right" } else { "left" }
+        let other_tabs = if side == "left" { m.space.rightTabs } else { m.space.leftTabs }
+        for tab in panels() {
+            if match_rank(tab_title(tab), q) >= 4 && match_rank(tab, q) >= 4 { continue }
+            let hint = if tabs.contains(tab) { if tab == selected { "Active" } else { "Show" } } else if other_tabs.contains(tab) { "Move here" } else { "Add" }
+            rows.push(choice(tab_title(tab), hint, tab_glyph(tab), ["dock", "show", tab.clone(), side.clone()]))
+        }
+        if !selected.is_empty() {
+            rows.push(choice("Move ${tab_title(selected)} to $other", "", "arrow.left.arrow.right", ["dock", "move", selected.clone(), other]))
+            rows.push(choice("Remove ${tab_title(selected)}", "From sidebar", "minus.circle", ["dock", "remove", selected.clone()]))
+        }
+        rows.push(choice("Hide $side sidebar", "", "sidebar.$side", ["dock", "hide", side.clone()]))
+    }
+    rows
+}
+priv fn searchable(kind: str) -> bool { one(kind, "quick palette scopes bases views context dock order templates history") }
+priv fn refresh_choices(mut d: Shell, m: Model, t: Theme) needs { Mac } {
+    d.revision = new_id()
+    let w: f64 = 576.0
+    let h: f64 = 366.0
+    let index = d.pop.listStart
+    if d.pop.list != 0 {
+        remove(d.pop.list)
+        d.controls = d.controls.slice(0, index)
+        d.buttons = d.buttons.slice(0, index)
+    }
+    d.pop.choices.clear()
+    let items = choices(d.pop, m)
+    if d.pop.selected >= items.len() { d.pop.selected = 0 }
+    let y = std.num.max(h, items.len().to_f64() * 40.0)
+    let doc = scrolled(d.pop.card, 10.0, 48.0, w - 20.0, h, y)
+    d.pop.list = msg(doc, "enclosingScrollView")
+    if items.is_empty() { let _ = label(doc, "No results", 15.0, y - 44.0, w - 50.0, 14.0, t.muted) }
+    for i in 0..items.len() {
+        let row = items[i]
+        let active = i == d.pop.selected
+        d.pop.choices.push(row.command.clone())
+        y -= 40.0
+        if active { rounded(rect(doc, 4.0, y + 1.0, w - 28.0, 38.0, t.selected), 7.0) }
+        let sym = view(doc, "NSImageView", 15.0, y + 11.0, 18.0, 18.0)
+        set(sym, "setImage:", msg(cls("NSImage"), "imageWithSystemSymbolName:accessibilityDescription:", ns(row.symbol), 0))
+        set(sym, "setContentTintColor:", hex(if active { t.accent } else { t.muted }))
+        let _ = label(doc, row.title, 44.0, y + 8.0, w - 254.0, 14.0, if active { t.accent } else { t.ink }, active)
+        let hint = label(doc, row.caption, w - 205.0, y + 8.0, 163.0, 12.0, t.muted)
+        set(hint, "setAlignment:", 2)
+        let _ = hit(mut d, doc, 4.0, y + 1.0, w - 28.0, 38.0, row.title, ["pick", "$i"])
+        if active { real(doc, "scrollRectToVisible:", 0.0, y, w - 20.0, 40.0) }
+    }
+    set(d.pop.notice, "setStringValue:", ns(if items.is_empty() { "Esc  Close" } else { "↑ ↓  Navigate       Return  Choose       Esc  Close" }))
+}
+priv fn draw_palette(mut d: Shell, m: Model, t: Theme, w: f64, h: f64) needs { Mac } {
+    let card = d.pop.card
+    let box = rect(card, 18.0, h - 98.0, w - 36.0, 37.0, t.side)
+    rounded(box, 7.0)
+    let hint = if d.pop.kind == "quick" { "Find or create a note…" } else if d.pop.kind == "palette" { "Type a command…" } else { "Filter…" }
+    let field = field(box, hint, d.pop.query, 12.0, 2.0, w - 58.0, t)
+    d.pop.input = field
+    d.pop.listStart = d.buttons.len()
+    refresh_choices(mut d, m, t)
+    set(d.win, "makeFirstResponder:", field)
+    let edit = msg(field, "currentEditor")
+    if edit != 0 {
+        let end = units(d.pop.query)
+        choose_range(edit, std.num.min(d.pop.cursor, end), 0)
+    }
+}

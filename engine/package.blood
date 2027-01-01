@@ -1,0 +1,6 @@
+Package {
+    name: "hematite"
+    version: "0.2.0"
+    entry: "hematite.main"
+    ffi: .Some { value: Ffi { symbols: ["objc_*", "sel_registerName", "bcopy", "memcpy", "dlsym", "hematite_snapshot", "hematite_found", "class_addMethod", "hematite_undo_manager", "hematite_open", "hematite_close", "hematite_put", "hematite_remove", "hematite_find", "hematite_facts", "hematite_resolve", "hematite_plan", "hematite_mentions", "hematite_move", "hematite_merge", "hematite_labels", "hematite_property", "hematite_take", "FSEventStream*", "hematite_vault_changed"], macos: Link { libs: ["objc"], frameworks: ["AppKit", "WebKit", "CoreServices"] } } }
+}

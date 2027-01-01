@@ -1,0 +1,80 @@
+namespace hematite
+
+@derive(std.Json)
+pub struct Note {
+    pub path: str
+    pub text: str
+    pub links: Vec<str>
+    pub headings: Vec<str>
+    pub tags: Vec<str>
+    pub words: u64
+    pub modified: i64 = 0
+}
+
+priv fn parse(path: str, text: str) -> Note {
+    let links: Vec<str> = []
+    let headings: Vec<str> = []
+    let tags: Vec<str> = []
+    let words: u64 = 0
+    let fence = ""
+    for line in text.lines() {
+        let in_code = !fence.is_empty()
+        fence = next_fence(line, fence)
+        if in_code || !fence.is_empty() { continue }
+        if line.starts_with("#") && line.contains(" ") {
+            let prefix = line.split(" ")[0]
+            if prefix.replace("#", "").is_empty() && prefix.len() <= 6 {
+                headings.push(line.clone())
+            }
+        }
+        for word in line.replace("\t", " ").split(" ") {
+            if word.is_empty() || word.replace("#", "").is_empty() || word == "-" { continue }
+            words += 1
+            if word.starts_with("#") { tags.push(word.clone()) }
+        }
+        let start: u64 = 0
+        while start < line.len() {
+            let left = next_wiki(line, start) + 2
+            if left > line.len() { break }
+            let right = line.find_from("]]", left) ?? break
+            let name = line[left..right].clone().split("|")[0].split("#")[0].trim()
+            if !name.is_empty() { links.push(name) }
+            start = right + 2
+        }
+    }
+    if text.starts_with("---") {
+        for pair in properties(text) {
+            let (key, value) = pair
+            if std.text.lower(key) == "tags" {
+                for item in value.split(",") {
+                    let tag = item.trim().replace("#", "")
+                    if !tag.is_empty() && !tags.contains("#$tag") { tags.push("#$tag") }
+                }
+            }
+        }
+    }
+    Note { path: path.clone(), text: text.clone(), links, headings, tags, words }
+}
+
+priv fn scan(root: str, prefix: str, mut notes: Vec<Note>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for entry in std.sys.Fs.list("$root/$prefix")? {
+        if entry.name.starts_with(".") { continue }
+        let path = "$prefix${entry.name}"
+        let full = "$root/$path"
+        let stat = std.sys.Fs.lstat(full)?
+        if stat.kind is .Dir {
+            scan(root, "$path/", mut notes)?
+        } else if stat.kind is .File && path.ends_with(".md") {
+            let note = parse(path, std.sys.Fs.read_text(full)?)
+            note.modified = stat.modified.ns
+            notes.push(note)
+        }
+    }
+}
+
+
+test "metadata skips fenced examples" {
+    let n = parse("test.md", "# Tide\n[[Åland#Sea|islands]] #sea\n```\n[[example]]\n```")
+    assert n.links.len() == 1 && n.links[0] == "Åland"
+    assert n.headings[0] == "# Tide" && n.tags[0] == "#sea"
+}

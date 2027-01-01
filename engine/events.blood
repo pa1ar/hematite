@@ -1,0 +1,212 @@
+namespace hematite
+
+priv fn command_flag(ev: u64) -> bool needs { Mac } { msg(ev, "modifierFlags") & 1048576 != 0 }
+priv fn shortcut(key: str, shift: bool) -> Vec<str> {
+    match key {
+        "o" => ["panel", "quick"]
+        "p" => ["panel", "palette"]
+        "n" => ["form", "new"]
+        "d" => ["daily"]
+        "f" => ["search"]
+        "g" => ["graph"]
+        "s" => ["save"]
+        "w" => ["close"]
+        "q" => ["quit"]
+        "," => ["panel", "settings"]
+        "\\" => ["split"]
+        "a" => ["select-all"]
+        "c" => ["copy"]
+        "x" => ["cut"]
+        "v" => ["paste"]
+        "z" => [if shift { "redo" } else { "undo" }]
+        "1" => ["mode", "source"]
+        "2" => ["mode", "live"]
+        "3" => ["mode", "reading"]
+        "l" => ["address"]
+        _ => []
+    }
+}
+priv fn keyboard(mut d: Shell, mut m: Model, ev: u64) -> bool needs { Mac, std.sys.Fs, std.sys.Process } {
+    let code = msg(ev, "keyCode")
+    let enter = code == 36 || code == 76
+    let shift = msg(ev, "modifierFlags") & 131072 != 0
+    let modal = !d.pop.kind.is_empty()
+    let cmd = command_flag(ev)
+    if code == 53 {
+        if modal { dismiss(mut d) }
+        else {
+            remove(d.indicator)
+            d.indicator = 0
+            d.drag = ""
+            d.focus = "pane"
+            d.render = true
+        }
+        return true
+    }
+    if modal {
+        if (code == 125 || code == 126) && searchable(d.pop.kind) && !d.pop.choices.is_empty() {
+            let n = d.pop.choices.len()
+            let current = d.pop.selected
+            d.pop.selected = if code == 125 { (current + 1) % n } else { (current + n - 1) % n }
+            refresh_choices(mut d, m, styled(m.prefs, m.css))
+            return true
+        }
+        if code == 48 && d.pop.kind == "form" && !d.pop.fields.is_empty() {
+            let n = d.pop.fields.len()
+            let i = (d.pop.fieldIndex + (if shift { n - 1 } else { 1 })) % n
+            d.pop.fieldIndex = i
+            set(d.win, "makeFirstResponder:", d.pop.fields[i])
+            return true
+        }
+        if enter && (!one(d.pop.kind, "css base-source") || cmd) {
+            let _ = invoke(mut d, mut m, ["submit"])
+            return true
+        }
+    }
+    if !modal && enter {
+        if msg(d.search, "currentEditor") != 0 {
+            let text = string(msg(d.search, "stringValue"))
+            let r = invoke(mut d, mut m, ["filter", text])
+            if r.ok {
+                let hits = file_hits(m, m.space.filter, false, m.space.leftTab == "navigator" || m.space.rightTab == "navigator")
+                if !hits.is_empty() { let _ = invoke(mut d, mut m, ["open", m.notes[hits[0]].path.clone()]) }
+            }
+            return true
+        }
+        for i in 0..2 {
+            let v = d.sites[i].address
+            if msg(v, "currentEditor") != 0 {
+                let input = string(msg(v, "stringValue"))
+                let _ = invoke(mut d, mut m, ["web", input.trim(), side_at(i)])
+                d.focus = "pane"
+                return true
+            }
+        }
+    }
+    if !cmd { return false }
+    let key = std.text.lower(string(msg(ev, "charactersIgnoringModifiers")))
+    if shift && !modal {
+        for c in m.custom {
+            if !c.shortcut.is_empty() && c.shortcut == key {
+                let a: Vec<str> = if c.parameters.is_empty() { ["run", c.id.clone()] } else { ["form", "run ${c.id}"] }
+                let _ = invoke(mut d, mut m, a)
+                return true
+            }
+        }
+    }
+    let a = shortcut(key, shift)
+    if a.is_empty() { return false }
+    let op = a[0]
+    if one(op, "copy paste cut undo redo select-all") {
+        let v = msg(d.win, "firstResponder")
+        let current = d.sites[side_idx(m.space.active)]
+        if modal || v != current.editor {
+            if op == "undo" || op == "redo" {
+                let manager = msg(v, "undoManager")
+                if msg(manager, if op == "undo" { "canUndo" } else { "canRedo" }) != 0 { let _ = msg(manager, op) }
+            } else { let _ = responder(d.app, if op == "select-all" { "selectAll:" } else { "$op:" }) }
+            if modal { watch_panel(mut d, m) }
+            return true
+        }
+    }
+    if modal {
+        if op == "save" && one(d.pop.kind, "css base-source") { let _ = invoke(mut d, mut m, ["submit"]); return true }
+        if op == "close" { dismiss(mut d); return true }
+        if !one(op, "panel quit") { return true }
+    }
+    if op == "close" && !m.space.split { let _ = invoke(mut d, mut m, ["quit"]); return true }
+    let result = invoke(mut d, mut m, a)
+    if op == "search" && result.ok { d.focus = "search"; d.render = true }
+    if op == "save" && result.ok { info(mut d, result.message) }
+    true
+}
+priv fn mouse_down(mut d: Shell, mut m: Model, ev: u64, x: f64, y: f64) -> bool needs { Mac, std.sys.Fs, std.sys.Process } {
+    if !d.pop.kind.is_empty() {
+        let frame = components(d.pop.card, "frame")
+        if frame.len() == 4 && (x < frame[0] || x >= frame[0] + frame[2] || y < frame[1] || y >= frame[1] + frame[3]) {
+            dismiss(mut d)
+            return true
+        }
+        return false
+    }
+    if start_drag(mut d, m, x, y) { return true }
+    let which = pane_at(d.geometry, x)
+    if !which.is_empty() && y > d.geometry.bottom && y < d.geometry.height {
+        if which != m.space.active {
+            let r = run(mut m, ["focus", which.clone()])
+            if !r.ok { info(mut d, r.message); return true }
+            if active(m.space).kind == "web" && y > d.geometry.height - 44.0 {
+                let left = if which == "left" { d.geometry.start } else { d.geometry.middle }
+                let right = if which == "left" { d.geometry.middle } else { d.geometry.end }
+                if x > left + 102.0 && x < right - 45.0 { d.focus = "address" }
+            }
+            d.render = true
+        }
+        let p = active(m.space)
+        if p.kind == "note" && (p.mode == "reading" || command_flag(ev)) {
+            let a = note_at(d, which, x, y)
+            if !a.is_empty() {
+                let r = invoke(mut d, mut m, a)
+                if !r.ok && a[0] == "follow" { let _ = invoke(mut d, mut m, ["form", "new", a[1].split("|")[0].split("#")[0].clone()]) }
+                return true
+            }
+        }
+    }
+    false
+}
+priv fn filter_now(mut d: Shell, mut m: Model) needs { Mac, std.sys.Fs, std.sys.Process } {
+    let field = msg(d.search, "currentEditor")
+    if field == 0 || msg(field, "hasMarkedText") != 0 { return }
+    let text = string(msg(d.search, "stringValue"))
+    if text == m.space.filter { return }
+    let (at, count) = selection(field)
+    let r = run(mut m, ["filter", text.clone()])
+    if !r.ok { info(mut d, r.message); return }
+    d.focus = "search"
+    draw(mut d, m)
+    let now = msg(d.search, "currentEditor")
+    if now != 0 { choose_range(now, at, count) }
+}
+priv fn handle_event(mut d: Shell, mut m: Model, ev: u64) needs { Mac, std.sys.Fs, std.sys.Process } {
+    let k = msg(ev, "type")
+    if d.conflict != 0 {
+        if k == 10 && command_flag(ev) && string(msg(ev, "charactersIgnoringModifiers")) == "c" { let _ = responder(d.app, "copy:"); return }
+        if k == 10 { return }
+        set(d.app, "sendEvent:", ev)
+        if k == 1 && pressed(d.buttons[d.buttons.len() - 1]) {
+            let r = recover(mut d, mut m, ["resolve", "copy"])
+            if !r.ok { info(mut d, r.message) }
+        }
+        return
+    }
+    if k == 1 || k == 2 || k == 6 {
+        let location = components(ev, "locationInWindow")
+        if location.len() == 2 && msg(ev, "window") == d.win {
+            let x = location[0]
+            let y = location[1]
+            if k == 1 {
+                let r = flush(mut m, mut d)
+                if r.ok && mouse_down(mut d, mut m, ev, x, y) { return }
+            } else if !d.drag.is_empty() {
+                if k == 6 { track_drag(mut d, m, x, y) } else { end_drag(mut d, mut m, x, y) }
+                return
+            }
+        }
+    }
+    if k == 10 && keyboard(mut d, mut m, ev) { return }
+    set(d.app, "sendEvent:", ev)
+    if k != 10 && k != 1 && k != 2 && k != 3 && k != 4 { return }
+    if !d.pop.kind.is_empty() { watch_panel(mut d, m) }
+    else if k == 10 { filter_now(mut d, mut m) }
+    let saved = flush(mut m, mut d)
+    if !saved.ok { return }
+    if k == 10 { return }
+    let first = if d.pop.kind.is_empty() { 0 } else { d.menuCount }
+    for i in first..d.buttons.len() {
+        if pressed(d.buttons[i]) {
+            let cmd = d.controls[i].args.clone()
+            let _ = invoke(mut d, mut m, cmd)
+            return
+        }
+    }
+}

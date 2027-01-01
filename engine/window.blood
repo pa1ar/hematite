@@ -1,0 +1,235 @@
+namespace hematite
+
+@derive(std.Json)
+pub struct Control {
+    pub id: u64
+    pub title: str
+    pub args: Vec<str>
+}
+priv struct Site {
+    scroll: u64
+    editor: u64
+    browser: u64 = 0
+    address: u64 = 0
+    loaded: str = ""
+    mode: str = ""
+    body: str = ""
+    url: str = ""
+    lastUrl: str = ""
+    cursor: u64 = std.u64.MAX
+    zoom: u64 = 100
+}
+priv struct Popup {
+    kind: str = ""
+    title: str = ""
+    input: u64 = 0
+    text: str = ""
+    query: str = ""
+    selected: u64 = 0
+    args: Vec<str>
+    fields: Vec<u64>
+    choices: Vec<Vec<str>>
+    box: u64 = 0
+    error: str = ""
+    card: u64 = 0
+    list: u64 = 0
+    notice: u64 = 0
+    listStart: u64 = 0
+    cursor: u64 = std.u64.MAX
+    length: u64 = 0
+    fieldIndex: u64 = 0
+    hints: Vec<str> = []
+    values: Vec<str> = []
+    files: Vec<str> = []
+    pane: str = ""
+}
+priv fn empty_popup() -> Popup { Popup { args: [], fields: [], choices: [] } }
+@derive(Copy)
+priv struct Geometry {
+    width: f64 = 1400.0
+    height: f64 = 850.0
+    left: f64 = 234.0
+    right: f64 = 236.0
+    start: f64 = 282.0
+    end: f64 = 1164.0
+    middle: f64 = 723.0
+    bottom: f64 = 30.0
+}
+priv struct Shell {
+    win: u64
+    app: u64
+    root: u64
+    stage: u64 = 0
+    status: u64 = 0
+    footer: u64 = 0
+    search: u64 = 0
+    geometry: Geometry = Geometry {}
+    pop: Popup
+    sites: Vec<Site>
+    buttons: Vec<u64>
+    controls: Vec<Control>
+    tip: str = ""
+    conflict: u64 = 0
+    banner: u64 = 0
+    lastError: str = ""
+    drag: str = ""
+    dragSide: str = ""
+    dragStart: f64 = 0.0
+    dragY: f64 = 0.0
+    dragItem: str = ""
+    pending: Vec<str> = []
+    indicator: u64 = 0
+    running: bool = true
+    render: bool = true
+    refreshPending: bool = false
+    focus: str = ""
+    token: str = ""
+    revision: str = ""
+    tick: u64 = 0
+    stream: u64 = 0
+    changed: u64 = 0
+    watched: str = ""
+    menuCount: u64 = 0
+    gitStatus: str = ""
+    live: bool = true
+}
+priv fn site(root: u64) -> Site needs { Mac } {
+    let scroll = scroll(root, 0.0, 0.0, 600.0, 600.0)
+    let edit = editor(scroll, 600.0, 600.0)
+    Site { scroll, editor: edit }
+}
+priv fn window() -> Shell needs { Mac } {
+    let app = msg(cls("NSApplication"), "sharedApplication")
+    set(app, "setActivationPolicy:", 0)
+    let _ = msg(app, "finishLaunching")
+    let win = msg(msg(cls("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", 15, 2, 0, 0, 0.0, 0.0, 1400.0, 850.0)
+    set(win, "setReleasedWhenClosed:", 0)
+    set(win, "setTitle:", ns("Hematite"))
+    real(win, "setContentMinSize:", 980.0, 620.0)
+    let root = msg(win, "contentView")
+    let _ = msg(win, "center")
+    let sites: Vec<Site> = [site(root), site(root)]
+    Shell { win, app, root, pop: empty_popup(), sites, buttons: [], controls: [], token: new_id() }
+}
+priv fn measure(d: Shell, m: Model) -> Geometry needs { Mac } {
+    let g = d.geometry
+    let dims = components(d.root, "frame")
+    if dims.len() == 4 && dims[2] > 600.0 && dims[3] > 400.0 {
+        g.width = dims[2]
+        g.height = dims[3]
+    }
+    let left = m.space.leftTab
+    let right = m.space.rightTab
+    let nav_bonus: f64 = if g.width >= 1250.0 && !m.space.split { 170.0 } else { 0.0 }
+    g.left = if left.is_empty() { 0.0 } else { m.prefs.leftWidth.to_f64() + (if left == "navigator" { nav_bonus } else { 0.0 }) }
+    g.right = if right.is_empty() { 0.0 } else { m.prefs.rightWidth.to_f64() + (if right == "navigator" { nav_bonus } else { 0.0 }) }
+    let needed: f64 = if m.space.split { 650.0 } else { 380.0 }
+    if g.width - g.left - g.right - 48.0 < needed {
+        if g.left > 0.0 { g.left = 206.0 }
+        if g.right > 0.0 { g.right = 206.0 }
+    }
+    if g.width - g.left - g.right - 48.0 < needed {
+        if left != "local-graph" && one(right, "navigator git properties local-graph") { g.left = 0.0 } else { g.right = 0.0 }
+    }
+    g.start = 48.0 + g.left
+    g.end = g.width - g.right
+    let proposed = (g.end - g.start) * m.space.ratio.to_f64() / 100.0
+    g.middle = if m.space.split { g.start + std.num.max(300.0, std.num.min(g.end - g.start - 300.0, proposed)).floor() } else { g.end }
+    g.bottom = if m.prefs.showStatus { 30.0 } else { 0.0 }
+    g
+}
+priv fn side_at(i: u64) -> str { if i == 0 { "left" } else { "right" } }
+priv fn side_idx(s: str) -> u64 { if s == "right" { 1 } else { 0 } }
+priv fn add_control(mut d: Shell, v: u64, title: str, args: Vec<str>) needs { Mac } {
+    let id = d.buttons.len()
+    d.buttons.push(v)
+    d.controls.push(Control { id, title: title.clone(), args: args.clone() })
+    set(v, "setToolTip:", ns(title))
+    set(v, "setAccessibilityLabel:", ns(title))
+}
+priv fn hit(mut d: Shell, parent: u64, x: f64, y: f64, w: f64, h: f64, title: str, args: Vec<str>) -> u64 needs { Mac } {
+    let v = view(parent, "NSButton", x, y, w, h)
+    set(v, "setButtonType:", 2)
+    set(v, "setBordered:", 0)
+    set(v, "setAlignment:", 0)
+    set(v, "setLineBreakMode:", 4)
+    set(v, "setTitle:", ns(""))
+    add_control(mut d, v, title, args)
+    v
+}
+priv fn action(mut d: Shell, p: u64, t: Theme, x: f64, y: f64, w: f64, title: str, args: Vec<str>, highlight: bool = false) -> u64 needs { Mac } {
+    let v = hit(mut d, p, x, y, w, 28.0, title, args)
+    if highlight { bg(v, hex(t.selected)); rounded(v, 6.0) }
+    caption(v, "  $title", if highlight { t.accent.clone() } else { t.ink.clone() }, 13.0, highlight)
+    v
+}
+priv fn icon(mut d: Shell, p: u64, t: Theme, x: f64, y: f64, glyph: str, title: str, args: Vec<str>, selected: bool = false, width: f64 = 30.0) -> u64 needs { Mac } {
+    let v = hit(mut d, p, x, y, width, 30.0, title, args)
+    if selected { bg(v, hex(t.selected)); rounded(v, 6.0) }
+    set(v, "setAlignment:", 1)
+    symbol(v, glyph, if selected { t.accent.clone() } else { t.muted.clone() })
+    v
+}
+priv fn info(mut d: Shell, text: str) needs { Mac } {
+    d.tip = text.clone()
+    set(d.status, "setStringValue:", ns(text))
+    set(d.status, "setToolTip:", ns(text))
+}
+priv fn place_editor(mut s: Site, m: Model, p: Pane, t: Theme, x: f64, y: f64, w: f64, h: f64) needs { Mac } {
+    let i = find_note(m.notes, p.target)
+    if i == m.notes.len() || m.notes[i].path != p.target { hide(s.scroll, true); s.loaded = ""; return }
+    let n = m.notes[i]
+    let gutter = std.num.max(12.0, std.num.max((w - 710.0) / 2.0, w * 0.055)).floor()
+    let width = w - gutter * 2.0
+    hide(s.scroll, false)
+    box(s.scroll, x + gutter, y + 8.0, width, h - 24.0)
+    real(s.editor, "setMinSize:", 0.0, h - 24.0)
+    real(s.editor, "setMaxSize:", width, 10000000.0)
+    real(s.editor, "setTextContainerInset:", 0.0, 12.0)
+    set(s.editor, "setAccessibilityLabel:", ns(p.target))
+    if s.loaded != p.target || s.body != n.text {
+        let (old, _) = selection(s.editor)
+        let at = if s.loaded == p.target { std.num.min(old, units(n.text)) } else { 0 }
+        set(s.editor, "setString:", ns(n.text))
+        let _ = msg(msg(s.editor, "undoManager"), "removeAllActions")
+        s.loaded = p.target.clone()
+        s.body = n.text.clone()
+        choose_range(s.editor, at, 0)
+    }
+    s.mode = p.mode.clone()
+    style_selection(s.editor, t)
+    decorate(s.editor, n.text, p, t)
+    let (cursor, _) = selection(s.editor)
+    s.cursor = cursor
+}
+priv fn place_web(mut s: Site, root: u64, p: Pane, x: f64, y: f64, w: f64, h: f64) needs { Mac } {
+    if s.browser == 0 {
+        let config = msg(cls("WKWebViewConfiguration"), "new")
+        set(config, "setWebsiteDataStore:", msg(cls("WKWebsiteDataStore"), "nonPersistentDataStore"))
+        let wk = msg(msg(cls("WKWebView"), "alloc"), "initWithFrame:configuration:", config, 0, 0, 0, x, y, w, h)
+        release(config)
+        set(root, "addSubview:", wk)
+        release(wk)
+        s.browser = wk
+    }
+    hide(s.browser, false)
+    box(s.browser, x, y, w, h)
+    real(s.browser, "setPageZoom:", p.zoom.to_f64() / 100.0)
+    if s.url != p.target {
+        let url = msg(cls("NSURL"), "URLWithString:", ns(p.target))
+        let req = msg(cls("NSURLRequest"), "requestWithURL:", url)
+        set(s.browser, "loadRequest:", req)
+        s.url = p.target.clone()
+        s.lastUrl = ""
+    }
+}
+priv fn free_web(mut s: Site) needs { Mac } {
+    if s.browser != 0 {
+        let _ = msg(s.browser, "stopLoading")
+        remove(s.browser)
+        s.browser = 0
+        s.address = 0
+        s.url = ""
+        s.lastUrl = ""
+    }
+}

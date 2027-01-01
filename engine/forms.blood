@@ -1,0 +1,161 @@
+namespace hematite
+
+// Forms use the same command ids as the terminal. The optional target pane
+// is captured at presentation time so a delayed submit has an explicit target.
+priv fn form_labels(id: str) -> Vec<str> {
+    match id {
+        "new" => ["Note name or path"]
+        "move" => ["Source note", "Destination in this vault"]
+        "web" => ["Web address"]
+        "open" => ["Note path", "Pane (optional)"]
+        "vault" => ["Vault directory"]
+        "search" => ["Search all notes"]
+        "workspace" => ["Left note or URL", "Right note or URL", "Focus (left or right)", "Split percentage (30 to 70)"]
+        "property set" => ["Property name", "Value", "Note path"]
+        "property remove" => ["Property name", "Note path"]
+        "base new" => ["Base name or path"]
+        "base filter" => ["Filter expression"]
+        "graph filter" => ["Name or text"]
+        "dock page local-graph" => ["Page number (starts at 0)"]
+        "commit note" => ["Commit message", "Note path"]
+        "git commit" => ["Commit message", "Path (blank for entire vault)"]
+        "git ignore type" => ["File extension"]
+        "git ignore folder" => ["Vault folder"]
+        "git ignore size" => ["Maximum size in bytes"]
+        "git show" | "git restore" => ["Revision", "Path"]
+        "set" => ["Setting", "Value"]
+        "insert" => ["Text"]
+        "write" | "append" => ["Note path", "Text"]
+        "in" => ["Pane", "Command", "Parameter (optional)"]
+        _ => {
+            for s in registry() {
+                if s.id != id || s.parameters.is_empty() { continue }
+                return s.parameters.split(" ")
+            }
+            []
+        }
+    }
+}
+priv fn form_title(id: str) -> str {
+    if id == "commit note" { return "Commit current note" }
+    if id == "graph filter" { return "Filter graph" }
+    for s in registry() { if s.id == id { return s.label.clone() } }
+    ""
+}
+priv fn describe_form(id: str, m: Model) -> str {
+    match id {
+        "move" => "Preview changes to destination and wiki links before moving."
+        "new" => "Use a slash to place a note in a folder."
+        "base filter" => "Try status == \"Writing\" or file.hasTag(\"fieldwork\")."
+        "base new" => "Create a table with name, status, tags and folder."
+        "graph filter" => "Leave blank to remove the filter."
+        "property remove" => "This removes the named field from the Markdown file."
+        "property set" => "Saved in the note’s YAML frontmatter."
+        "git init" => "Create a repository in ${m.space.vault}?"
+        "git restore" => "Replace the file on disk. A recovery reference is kept in Git."
+        "git ignore clear" => "Remove the managed exclusions from .gitignore?"
+        "git ignore size" => "Rebuild the list of large files before each commit."
+        "git commit" => "This saves a local version. Nothing gets pushed."
+        "workspace" => "Use web:1ar.io for a website. Leave the right pane empty for a single view."
+        "vault" => "Open a folder of Markdown files."
+        _ => "hematite $id"
+    }
+}
+priv fn setup_form(m: Model, id: str, values: Vec<str>) -> Popup {
+    let po = empty_popup()
+    po.kind = "form"
+    po.title = form_title(id)
+    po.args = id.split(" ")
+    po.hints = form_labels(id)
+    for c in m.custom {
+        if id == "run ${c.id}" { po.hints = c.parameters.clone(); po.title = c.title.clone() }
+    }
+    po.pane = m.space.active.clone()
+    if (id == "base filter" || id == "graph filter" || id == "base new") && side(arg(values, 1)) { po.pane = values[1].clone() }
+    let current = get_pane(m.space, po.pane)
+    let target = if current.kind == "note" { current.target.clone() } else { "" }
+    let defaults: Vec<str> = match id {
+        "web" => [if current.kind == "web" { current.target.clone() } else { "https://" }]
+        "vault" => [m.space.vault.clone()]
+        "move" => [target.clone(), target.clone()]
+        "property set" => ["", "", target.clone()]
+        "property remove" => ["", target.clone()]
+        "commit note" => ["", target.clone()]
+        "git show" | "git restore" => ["HEAD", target.clone()]
+        "git ignore size" => ["10485760"]
+        "base filter" | "graph filter" => [current.query.clone()]
+        "search" => [m.space.filter.clone()]
+        "workspace" => [pane_arg(m.space.left), if m.space.split { pane_arg(m.space.right) } else { "" }, m.space.active.clone(), "${m.space.ratio}"]
+        _ => []
+    }
+    for i in 0..po.hints.len() { po.values.push(arg(values, i, arg(defaults, i))) }
+    if id == "move" && !arg(po.values, 0).is_empty() { po.fieldIndex = 1 }
+    if id == "property set" && !arg(values, 0).is_empty() { po.fieldIndex = 1 }
+    po
+}
+priv fn pane_arg(p: Pane) -> str {
+    if p.kind == "graph" { return "graph" }
+    if p.kind == "base" && p.target.is_empty() { return "base" }
+    p.target.clone()
+}
+priv fn form_args(po: Popup, m: Model, values: Vec<str>) -> Vec<str> {
+    let id = std.text.join(po.args, " ")
+    let v = po.values.clone()
+    for i in 0..values.len() {
+        if i >= v.len() { v.push(values[i].clone()) }
+        else { v[i] = values[i].clone() }
+    }
+    if id == "workspace" {
+        let c: Vec<str> = ["workspace", "--left", arg(v, 0), "--ratio", arg(v, 3, "50")]
+        if arg(v, 1).is_empty() { c.push("--single") }
+        else { c.push("--right"); c.push(v[1].clone()); c.push("--focus"); c.push(arg(v, 2, "left")) }
+        return c
+    }
+    if id == "graph filter" {
+        let p = get_pane(m.space, po.pane)
+        return ["in", po.pane.clone(), "graph", if p.target.is_empty() { "all" } else { "local" }, arg(v, 0)]
+    }
+    if id == "base filter" || id == "base new" { return ["in", po.pane.clone(), "base", po.args[1].clone(), arg(v, 0)] }
+    if id == "web" { return ["web", arg(v, 0), po.pane.clone()] }
+    if id == "commit note" && !arg(v, 1).is_empty() { return ["git", "commit", arg(v, 0), arg(v, 1)] }
+    let out = po.args.clone()
+    for i in 0..v.len() {
+        if i == v.len() - 1 && v[i].is_empty() && (one(id, "open in") || id == "git commit" || arg(po.hints, i).starts_with("[")) { continue }
+        out.push(v[i].clone())
+    }
+    out
+}
+priv fn form_button(id: str) -> str {
+    match id {
+        "move" => "Preview"
+        "confirm move" => "Move"
+        "property remove" => "Remove"
+        "git restore" => "Restore"
+        "vault" | "open" | "web" => "Open"
+        "git commit" | "commit note" => "Commit"
+        "git init" => "Initialize"
+        "base new" | "new" => "Create"
+        _ => "Apply"
+    }
+}
+priv fn draw_form(mut d: Shell, m: Model, t: Theme, w: f64, h: f64) needs { Mac } {
+    let card = d.pop.card
+    let id = std.text.join(d.pop.args, " ")
+    let caption = if id == "confirm move" { arg(d.pop.files, 2) } else { describe_form(id, m) }
+    let prompt = label(card, caption, 23.0, h - 78.0, w - 46.0, 13.0, t.muted)
+    set(prompt, "setToolTip:", ns(caption))
+    let top = h - 110.0
+    for i in 0..d.pop.hints.len() {
+        let hint = d.pop.hints[i]
+        let _ = label(card, hint, 23.0, top, w - 46.0, 12.0, t.ink, true)
+        let input = rect(card, 23.0, top - 42.0, w - 46.0, 36.0, t.side)
+        rounded(input, 6.0)
+        let f = field(input, hint, arg(d.pop.values, i), 10.0, 2.0, w - 67.0, t)
+        d.pop.fields.push(f)
+        top -= 79.0
+    }
+    let _ = action(mut d, card, t, w - 206.0, 18.0, 83.0, "Cancel", ["dismiss"])
+    let submit = action(mut d, card, t, w - 115.0, 18.0, 92.0, form_button(id), ["submit"], true)
+    set(submit, "setAlignment:", 1)
+    if d.pop.fieldIndex < d.pop.fields.len() { set(d.win, "makeFirstResponder:", d.pop.fields[d.pop.fieldIndex]) }
+}
