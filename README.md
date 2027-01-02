@@ -19,4 +19,4 @@ hematite --show run research "Note taking" 1ar.io
 
 Try the [sample vault](Fieldwork/) first. Edits write directly to your files.
 
-[Build and test](docs/guide.md#build-and-verify) / [Mac](docs/guide.md#the-workspace) / [iPhone](docs/guide.md#on-an-iphone) / [CLI](docs/terminal.md) / [Experimental sync](docs/sync.md) / [Limitations](docs/guide.md#experimental-boundaries) / [MIT](LICENSE)
+[Build and test](docs/guide.md#build-and-verify) / [Mac](docs/guide.md#the-workspace) / [iPhone](docs/guide.md#on-an-iphone) / [CLI](docs/terminal.md) / [Built-in sync](docs/sync.md) / [Drive plugin for Obsidian](https://github.com/pa1ar/hematite-sync) / [Limitations](docs/guide.md#experimental-boundaries) / [MIT](LICENSE)
