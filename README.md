@@ -2,6 +2,8 @@
 
 An experimental Markdown notebook for Mac and iPhone. Both apps work offline and build independently from a shared [Blood](https://blood-lang.org/) engine.
 
+https://github.com/user-attachments/assets/36f77135-4423-4d19-93ae-a9ae18646e59
+
 ```text
                    Blood engine
        Markdown, search, links, sync rules
